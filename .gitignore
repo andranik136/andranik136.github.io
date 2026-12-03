@@ -2,5 +2,7 @@ node_modules/
 **/node_modules/
 dist/
 **/dist/
+!webapps/duskgrid/dist/
+!webapps/duskgrid/dist/**
 *.tsbuildinfo
 .DS_Store

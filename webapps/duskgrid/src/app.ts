@@ -1,0 +1,511 @@
+import {
+  ACESFilmicToneMapping,
+  PCFSoftShadowMap,
+  Raycaster,
+  Scene,
+  Vector2,
+} from 'three';
+import { WebGPURenderer } from 'three/webgpu';
+import {
+  CameraMode,
+  CitySettings,
+  DEFAULT_CITY,
+  DEFAULT_RENDER,
+  DEFAULT_SIM,
+  RenderSettings,
+  SimSettings,
+  STANDARD_BENCHMARK,
+} from './config';
+import { BenchmarkRunner } from './benchmark';
+import { randomSeedString } from './core/rng';
+import { CameraManager } from './cameras/cameraManager';
+import { City } from './generator/city';
+import { Atmosphere } from './lighting/atmosphere';
+import { PostFX } from './lighting/postfx';
+import { DEFAULT_MOOD, MoodSettings, PresetStore } from './lighting/presets';
+import { Bicyclists } from './simulation/bicyclists';
+import { Pedestrians } from './simulation/pedestrians';
+import { Traffic } from './simulation/traffic';
+import { HUD } from './ui/hud';
+
+/** Top-level orchestrator for DuskGrid: renderer, world, lighting, simulation, cameras and HUD. */
+export class DuskGridApp {
+  private readonly renderer: WebGPURenderer;
+  private readonly scene = new Scene();
+  private readonly atmosphere: Atmosphere;
+  private postfx: PostFX | null = null;
+  private readonly presets = new PresetStore();
+  private readonly raycaster = new Raycaster();
+  private readonly benchmark = new BenchmarkRunner();
+
+  private citySettings: CitySettings = { ...DEFAULT_CITY };
+  private simSettings: SimSettings = { ...DEFAULT_SIM };
+  private renderSettings: RenderSettings = { ...DEFAULT_RENDER };
+
+  private city: City;
+  private traffic: Traffic;
+  private pedestrians: Pedestrians;
+  private bicyclists: Bicyclists;
+  private readonly cameras: CameraManager;
+  private readonly hud: HUD;
+
+  private rafId = 0;
+  private lastTime = performance.now();
+  private simTime = 0;
+  private atmoTime = 0;
+  private fpsAccum = 0;
+  private fpsFrames = 0;
+  private currentFps = 60;
+  private readonly recentFrameMs: number[] = [];
+  private vehicleHudTimer = 0;
+
+  constructor(private readonly canvas: HTMLCanvasElement, hudRoot: HTMLElement) {
+    this.renderer = new WebGPURenderer({
+      canvas,
+      antialias: true,
+      powerPreference: 'high-performance',
+    });
+    this.renderer.toneMapping = ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1;
+    this.renderer.shadowMap.enabled = this.renderSettings.shadows;
+    this.renderer.shadowMap.type = PCFSoftShadowMap;
+    this.renderer.setPixelRatio(this.renderSettings.pixelRatio);
+    this.renderer.setSize(window.innerWidth, window.innerHeight, false);
+
+    this.atmosphere = new Atmosphere(this.scene, this.renderer);
+    this.atmosphere.setMood(DEFAULT_MOOD);
+
+    this.city = new City(this.citySettings);
+    this.traffic = new Traffic(this.city, this.simSettings.trafficDensity, this.citySettings.seed);
+    this.pedestrians = new Pedestrians(this.city, this.simSettings.pedestrianDensity, this.citySettings.seed);
+    this.bicyclists = new Bicyclists(this.city, this.simSettings.trafficDensity, this.citySettings.seed);
+    this.scene.add(this.city.group, this.traffic.group, this.pedestrians.group, this.bicyclists.group);
+    this.atmosphere.setShadowExtent(this.computeShadowExtent());
+
+    this.cameras = new CameraManager(canvas, this.city, this.traffic, {
+      onModeChange: (mode) => {
+        this.hud.syncCameraMode(mode);
+        this.refreshVehicleHud();
+      },
+      onFlySpeedChange: (speed) => this.hud.syncFlySpeed(speed),
+      onCinematicShotChange: (label) => this.hud.syncCinematicShot(label),
+      onCanvasClick: (ndc) => this.handleCanvasClick(ndc),
+    });
+
+    this.hud = new HUD(
+      hudRoot,
+      this.citySettings,
+      this.atmosphere.mood,
+      this.simSettings,
+      this.renderSettings,
+      this.presets.all(),
+      {
+        onCityChange: (next) => {
+          this.citySettings = { ...next };
+          this.rebuildCity(true);
+        },
+        onRandomizeSeed: () => this.randomizeSeed(),
+        onMoodChange: (partial) => this.applyMood(partial),
+        onPresetSelect: (name) => this.selectPreset(name),
+        onPresetSave: (name) => {
+          this.presets.save(name, this.atmosphere.mood);
+          this.hud.syncPresets(this.presets.all(), name);
+          this.hud.showToast(`Saved preset "${name}"`);
+        },
+        onPresetDelete: (name) => {
+          this.presets.remove(name);
+          this.hud.syncPresets(this.presets.all(), null);
+          this.hud.showToast(`Deleted preset "${name}"`);
+        },
+        onPresetExport: () => this.presets.exportJSON(),
+        onPresetImport: (json) => {
+          const count = this.presets.importJSON(json);
+          this.hud.syncPresets(this.presets.all(), null);
+          return count;
+        },
+        onSimChange: (partial) => this.applySim(partial),
+        onRenderChange: (partial) => this.applyRender(partial),
+        onCameraMode: (mode) => this.cameras.setMode(mode),
+        onCinematicNext: (step) => this.hud.syncCinematicShot(this.cameras.nextCinematicShot(step)),
+        onCinematicAuto: (enabled) => this.cameras.setCinematicAuto(enabled),
+        onDashcamFov: (fov) => this.cameras.setDashcamFov(fov),
+        onDroneSpeed: (speed) => this.cameras.setDroneSpeed(speed),
+        onDroneAltitude: (mode) => {
+          this.cameras.setDroneAltitude(mode);
+          this.hud.syncDroneAltitude(mode);
+        },
+        onDroneNewRoute: () => this.cameras.resetDroneRoute(),
+        onDroneSkyscraper: () => this.cameras.triggerDroneSkyscraper(),
+        onFlySpeed: (speed) => this.cameras.setFlySpeed(speed),
+        onCycleVehicle: (step) => {
+          this.cameras.cycleDashcamVehicle(step);
+          this.refreshVehicleHud();
+        },
+        onRandomVehicle: () => {
+          this.cameras.pickRandomDashcamVehicle();
+          this.refreshVehicleHud();
+        },
+        onClearSelection: () => {
+          this.traffic.selected = -1;
+          this.refreshVehicleHud();
+        },
+        onCapturePNG: () => this.capturePNG(),
+        onToggleHUD: () => this.hud.setHidden(!this.hud.isHidden()),
+        onStartBenchmark: () => this.startBenchmark(),
+        onCancelBenchmark: () => this.cancelBenchmark(),
+      },
+    );
+
+    this.syncStats();
+    window.addEventListener('resize', this.onResize);
+    window.addEventListener('keydown', this.onGlobalKeyDown);
+  }
+
+  async init(): Promise<void> {
+    await this.renderer.init();
+    this.atmosphere.markReady();
+    this.atmosphere.update(0, this.atmoTime, this.cameras.camera);
+    this.postfx = new PostFX(this.renderer, this.scene, this.cameras.camera);
+    this.postfx.setSize(window.innerWidth, window.innerHeight, this.renderSettings.pixelRatio);
+    this.postfx.setBloom(this.renderSettings.bloom, this.atmosphere.mood.bloom);
+
+    const backend = this.renderer.backend as { isWebGPUBackend?: boolean } | undefined;
+    this.hud.syncBackend(backend?.isWebGPUBackend ? 'WebGPU' : 'WebGL');
+    this.syncStats();
+
+    this.lastTime = performance.now();
+    this.rafId = requestAnimationFrame(this.loop);
+  }
+
+  private computeShadowExtent(): number {
+    return Math.min(260, Math.max(120, this.city.layout.edge * 0.45));
+  }
+
+  private applyMood(partial: Partial<MoodSettings>): void {
+    this.atmosphere.setMood(partial);
+    this.postfx?.setBloom(this.renderSettings.bloom, this.atmosphere.mood.bloom);
+  }
+
+  private selectPreset(name: string): void {
+    const preset = this.presets.find(name);
+    if (!preset) return;
+    this.atmosphere.setMood(preset.mood);
+    this.postfx?.setBloom(this.renderSettings.bloom, this.atmosphere.mood.bloom);
+    this.hud.syncMood(this.atmosphere.mood, preset.name);
+  }
+
+  private applySim(partial: Partial<SimSettings>): void {
+    const prevTraffic = this.simSettings.trafficDensity;
+    const prevPeds = this.simSettings.pedestrianDensity;
+    this.simSettings = { ...this.simSettings, ...partial };
+
+    if (partial.trafficDensity !== undefined && partial.trafficDensity !== prevTraffic) {
+      this.scene.remove(this.traffic.group, this.bicyclists.group);
+      this.traffic.dispose();
+      this.bicyclists.dispose();
+      this.traffic = new Traffic(this.city, this.simSettings.trafficDensity, this.citySettings.seed);
+      this.bicyclists = new Bicyclists(this.city, this.simSettings.trafficDensity, this.citySettings.seed);
+      this.scene.add(this.traffic.group, this.bicyclists.group);
+      this.cameras.onTrafficChanged(this.traffic);
+      this.refreshVehicleHud();
+      this.syncStats();
+    }
+
+    if (partial.pedestrianDensity !== undefined && partial.pedestrianDensity !== prevPeds) {
+      this.scene.remove(this.pedestrians.group);
+      this.pedestrians.dispose();
+      this.pedestrians = new Pedestrians(this.city, this.simSettings.pedestrianDensity, this.citySettings.seed);
+      this.scene.add(this.pedestrians.group);
+      this.syncStats();
+    }
+  }
+
+  private applyRender(partial: Partial<RenderSettings>): void {
+    this.renderSettings = { ...this.renderSettings, ...partial };
+    this.postfx?.setBloom(this.renderSettings.bloom, this.atmosphere.mood.bloom);
+    this.renderer.shadowMap.enabled = this.renderSettings.shadows;
+    this.atmosphere.sun.castShadow = this.renderSettings.shadows;
+    if (partial.pixelRatio !== undefined) {
+      const w = Math.max(1, window.innerWidth);
+      const h = Math.max(1, window.innerHeight);
+      this.renderer.setPixelRatio(this.renderSettings.pixelRatio);
+      this.renderer.setSize(w, h, false);
+      this.postfx?.setSize(w, h, this.renderSettings.pixelRatio);
+    }
+    this.hud.syncRender(this.renderSettings);
+  }
+
+  private spawnAgents(vehicleCount: number, pedCount: number): void {
+    this.scene.remove(this.traffic.group, this.pedestrians.group, this.bicyclists.group);
+    this.traffic.dispose();
+    this.pedestrians.dispose();
+    this.bicyclists.dispose();
+
+    this.traffic = new Traffic(this.city, 1, this.citySettings.seed, vehicleCount);
+    this.pedestrians = new Pedestrians(this.city, 1, this.citySettings.seed, pedCount);
+    this.bicyclists = new Bicyclists(this.city, 1, this.citySettings.seed, Math.round(vehicleCount * 0.12));
+    this.scene.add(this.traffic.group, this.pedestrians.group, this.bicyclists.group);
+    this.cameras.onTrafficChanged(this.traffic);
+    this.refreshVehicleHud();
+    this.syncStats();
+  }
+
+  private startBenchmark(): void {
+    this.citySettings = { ...STANDARD_BENCHMARK.city };
+    this.simSettings = { ...DEFAULT_SIM, paused: false };
+    this.renderSettings = { ...STANDARD_BENCHMARK.render };
+    this.atmosphere.setMood(DEFAULT_MOOD);
+
+    const w = Math.max(1, window.innerWidth);
+    const h = Math.max(1, window.innerHeight);
+    this.renderer.shadowMap.enabled = this.renderSettings.shadows;
+    this.atmosphere.sun.castShadow = this.renderSettings.shadows;
+    this.renderer.setPixelRatio(this.renderSettings.pixelRatio);
+    this.renderer.setSize(w, h, false);
+    this.postfx?.setSize(w, h, this.renderSettings.pixelRatio);
+    this.postfx?.setBloom(this.renderSettings.bloom, this.atmosphere.mood.bloom);
+
+    this.hud.syncCity(this.citySettings);
+    this.hud.syncSim(this.simSettings);
+    this.hud.syncRender(this.renderSettings);
+    this.hud.syncMood(this.atmosphere.mood, 'Golden Dusk');
+    this.rebuildCity(true);
+    this.cameras.setHeroViewForBenchmark();
+
+    const first = this.benchmark.start();
+    this.spawnAgents(first.vehicles, first.pedestrians);
+    this.hud.setMenuOpen(false);
+    this.hud.setHidden(false);
+    this.simTime = 0;
+    this.hud.showToast('Starting Standard Stress Benchmark (< 29 FPS cutoff)...');
+  }
+
+  private cancelBenchmark(): void {
+    if (!this.benchmark.active) return;
+    this.benchmark.cancel();
+    this.hud.syncBenchmarkProgress(null);
+    this.cameras.onWorldChanged(this.city, this.traffic, true);
+    this.hud.showToast('Benchmark cancelled');
+  }
+
+  private randomizeSeed(): void {
+    this.citySettings = { ...this.citySettings, seed: randomSeedString() };
+    this.hud.syncCity(this.citySettings);
+    this.rebuildCity(true);
+    this.hud.showToast(`Seed: ${this.citySettings.seed}`);
+  }
+
+  private rebuildCity(resetHero: boolean): void {
+    this.scene.remove(this.city.group, this.traffic.group, this.pedestrians.group, this.bicyclists.group);
+    this.traffic.dispose();
+    this.pedestrians.dispose();
+    this.bicyclists.dispose();
+    this.city.dispose();
+
+    this.city = new City(this.citySettings);
+    this.traffic = new Traffic(this.city, this.simSettings.trafficDensity, this.citySettings.seed);
+    this.pedestrians = new Pedestrians(this.city, this.simSettings.pedestrianDensity, this.citySettings.seed);
+    this.bicyclists = new Bicyclists(this.city, this.simSettings.trafficDensity, this.citySettings.seed);
+    this.scene.add(this.city.group, this.traffic.group, this.pedestrians.group, this.bicyclists.group);
+
+    this.atmosphere.setShadowExtent(this.computeShadowExtent());
+    this.cameras.onWorldChanged(this.city, this.traffic, resetHero);
+    this.refreshVehicleHud();
+    this.syncStats();
+  }
+
+  private handleCanvasClick(ndc: Vector2): void {
+    this.raycaster.setFromCamera(ndc, this.cameras.camera);
+    const hit = this.traffic.pick(this.raycaster);
+    if (hit >= 0) {
+      this.traffic.selected = hit;
+      this.refreshVehicleHud();
+    } else if (this.cameras.mode !== 'dashcam' && this.traffic.selected >= 0) {
+      this.traffic.selected = -1;
+      this.refreshVehicleHud();
+    }
+  }
+
+  private refreshVehicleHud(): void {
+    const info = this.traffic.selected >= 0 ? this.traffic.describe(this.traffic.selected) : null;
+    this.hud.syncSelectedVehicle(info, this.cameras.mode);
+  }
+
+  private resolutionString(): string {
+    const w = Math.round(window.innerWidth * this.renderSettings.pixelRatio);
+    const h = Math.round(window.innerHeight * this.renderSettings.pixelRatio);
+    return `${w}×${h}`;
+  }
+
+  private syncStats(): void {
+    const samples = this.recentFrameMs;
+    let avgFps = this.currentFps;
+    let low1Fps = this.currentFps;
+    if (samples.length > 0) {
+      let sum = 0;
+      for (const ms of samples) sum += ms;
+      avgFps = 1000 / (sum / samples.length);
+      const sorted = [...samples].sort((a, b) => b - a);
+      const n1 = Math.max(1, Math.ceil(sorted.length * 0.01));
+      let s1 = 0;
+      for (let i = 0; i < n1; i++) s1 += sorted[i];
+      low1Fps = 1000 / (s1 / n1);
+    }
+    const frameMs = samples.length ? samples[samples.length - 1] : 1000 / Math.max(1, this.currentFps);
+    this.hud.syncPerf({
+      fps: this.currentFps,
+      frameMs,
+      avgFps,
+      low1Fps,
+      drawCalls: this.renderer.info.render.drawCalls || this.renderer.info.render.calls,
+      triangles: this.renderer.info.render.triangles,
+      resolution: this.resolutionString(),
+      ...this.city.stats,
+      vehicles: this.traffic.vehicles.length,
+      pedestrians: this.pedestrians.count,
+    });
+  }
+
+  capturePNG(): void {
+    this.renderFrame(0);
+    const dataUrl = this.canvas.toDataURL('image/png');
+    const a = document.createElement('a');
+    const stamp = Math.round(this.atmosphere.mood.time * 100)
+      .toString()
+      .padStart(2, '0');
+    a.href = dataUrl;
+    a.download = `tiny-living-city-${this.citySettings.seed}-t${stamp}.png`;
+    a.click();
+    this.hud.showToast('Saved PNG screenshot');
+  }
+
+  private readonly onResize = (): void => {
+    const w = Math.max(1, window.innerWidth);
+    const h = Math.max(1, window.innerHeight);
+    this.renderer.setPixelRatio(this.renderSettings.pixelRatio);
+    this.renderer.setSize(w, h, false);
+    this.cameras.resize(w, h);
+    this.postfx?.setSize(w, h, this.renderSettings.pixelRatio);
+  };
+
+  private readonly onGlobalKeyDown = (e: KeyboardEvent): void => {
+    const el = document.activeElement;
+    if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT')) return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+    let mode: CameraMode | null = null;
+    if (e.code === 'Digit1') mode = 'cinematic';
+    else if (e.code === 'Digit2') mode = 'dashcam';
+    else if (e.code === 'Digit3') mode = 'drone';
+    else if (e.code === 'Digit4') mode = 'fly';
+    if (mode) {
+      this.cameras.setMode(mode);
+      return;
+    }
+
+    if (e.code === 'Escape') {
+      if (this.benchmark.active) {
+        this.cancelBenchmark();
+      } else {
+        this.hud.setMenuOpen(!this.hud.isMenuOpen());
+      }
+      return;
+    }
+
+    if (e.code === 'KeyM') {
+      this.hud.setMenuOpen(!this.hud.isMenuOpen());
+    } else if (e.code === 'KeyB') {
+      if (this.benchmark.active) this.cancelBenchmark();
+      else this.startBenchmark();
+    } else if (e.code === 'KeyH') {
+      this.hud.setHidden(!this.hud.isHidden());
+    } else if (e.code === 'KeyP') {
+      this.simSettings.paused = !this.simSettings.paused;
+      this.hud.syncSim(this.simSettings);
+      this.hud.showToast(this.simSettings.paused ? 'Simulation paused' : 'Simulation resumed');
+    } else if (e.code === 'KeyR') {
+      this.randomizeSeed();
+    }
+  };
+
+  private renderFrame(dt: number, driveCamera = true): void {
+    if (driveCamera) this.cameras.update(dt);
+    this.atmosphere.update(dt, this.atmoTime, this.cameras.camera);
+    this.city.applyLighting(this.atmosphere.state, this.atmoTime);
+    const simDt = this.simSettings.paused ? 0 : dt * this.simSettings.simSpeed;
+    this.simTime += simDt;
+    this.traffic.showMarker = this.cameras.mode !== 'dashcam';
+    this.traffic.update(simDt, this.simTime, this.atmosphere.state, this.pedestrians);
+    this.pedestrians.update(simDt, this.atmosphere.mood.rain, this.traffic.signals, this.simTime, this.traffic);
+    this.bicyclists.update(simDt, this.simTime, this.atmosphere.state, this.traffic.signals, this.traffic, this.pedestrians);
+    this.postfx?.setBloom(this.renderSettings.bloom, this.atmosphere.state.bloom);
+    this.postfx?.render(dt);
+  }
+
+  private readonly loop = (now: number): void => {
+    const rawMs = Math.max(0.1, now - this.lastTime);
+    const dt = Math.min(0.05, Math.max(0.0001, rawMs / 1000));
+    this.lastTime = now;
+    this.atmoTime += dt;
+
+    this.recentFrameMs.push(rawMs);
+    if (this.recentFrameMs.length > 120) this.recentFrameMs.shift();
+
+    if (this.benchmark.active) {
+      const { progress, nextStep, result } = this.benchmark.step(
+        dt,
+        rawMs,
+        this.cameras.camera,
+        this.city,
+        this.traffic.vehicles.length,
+        this.pedestrians.count,
+        this.resolutionString(),
+        this.renderer.info.render.drawCalls || this.renderer.info.render.calls,
+        this.renderer.info.render.triangles,
+      );
+      this.renderFrame(dt, false);
+      this.hud.syncBenchmarkProgress(progress);
+      if (nextStep) {
+        this.spawnAgents(nextStep.vehicles, nextStep.pedestrians);
+      } else if (result) {
+        this.hud.syncBenchmarkProgress(null);
+        this.cameras.onWorldChanged(this.city, this.traffic, true);
+        this.hud.showBenchmarkResult(result);
+      }
+    } else {
+      this.renderFrame(dt, true);
+    }
+
+    this.fpsAccum += dt;
+    this.fpsFrames += 1;
+    if (this.fpsAccum >= 0.2) {
+      this.currentFps = this.fpsFrames / this.fpsAccum;
+      this.fpsAccum = 0;
+      this.fpsFrames = 0;
+      this.syncStats();
+    }
+
+    if (this.traffic.selected >= 0) {
+      this.vehicleHudTimer -= dt;
+      if (this.vehicleHudTimer <= 0) {
+        this.vehicleHudTimer = 0.2;
+        this.refreshVehicleHud();
+      }
+    }
+
+    this.rafId = requestAnimationFrame(this.loop);
+  };
+
+  dispose(): void {
+    cancelAnimationFrame(this.rafId);
+    window.removeEventListener('resize', this.onResize);
+    window.removeEventListener('keydown', this.onGlobalKeyDown);
+    this.cameras.dispose();
+    this.hud.dispose();
+    this.traffic.dispose();
+    this.pedestrians.dispose();
+    this.bicyclists.dispose();
+    this.city.dispose();
+    this.renderer.dispose();
+  }
+}
