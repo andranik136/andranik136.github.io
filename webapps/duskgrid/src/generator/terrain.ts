@@ -115,8 +115,9 @@ export function buildTerrainMesh(field: TerrainField, cityEdge: number, seed: st
   geo.computeBoundingSphere();
 
   const mat = patchCityMaterial(new MeshStandardMaterial({ vertexColors: true, roughness: 0.93, metalness: 0 }), {
-    key: 'ground',
+    key: 'road',
     wet: true,
+    surface: 'road',
   });
   const mesh = new Mesh(geo, mat);
   mesh.receiveShadow = true;

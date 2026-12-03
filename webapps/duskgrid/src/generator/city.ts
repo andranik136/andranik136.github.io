@@ -1,8 +1,12 @@
 import {
   BoxGeometry,
+  BufferGeometry,
+  CanvasTexture,
+  CircleGeometry,
   Color,
   ConeGeometry,
   CylinderGeometry,
+  Float32BufferAttribute,
   Group,
   InstancedBufferAttribute,
   InstancedMesh,
@@ -14,6 +18,7 @@ import {
   PlaneGeometry,
   Quaternion,
   SphereGeometry,
+  SRGBColorSpace,
   Texture,
   Vector3,
 } from 'three';
@@ -25,7 +30,7 @@ import { BuildingData, generateBuildings } from './buildings';
 import { cityUniforms, patchCityMaterial } from './cityMaterials';
 import { mergeColored } from './geometry';
 import { blockIndexAt, CityLayout, createLayout, Rect } from './layout';
-import { bakeLightMaps, buildMarkings, buildParkedCars, buildPlinthGeometry, buildSignals, buildStreetProps, SignalProps } from './streets';
+import { bakeLightMaps, buildBikeLaneSigns, buildMarkings, buildParkedCars, buildPlinthGeometry, buildSignals, buildStreetProps, SignalProps } from './streets';
 import { buildTerrainMesh, TerrainField } from './terrain';
 
 /** Lighting values the city needs each frame (supplied by the atmosphere). */
@@ -67,17 +72,28 @@ export class City {
     this.group.add(buildTerrainMesh(this.terrain, this.layout.edge, settings.seed));
 
     // Raised blocks: sidewalks, curbs, lots, parks.
-    const plinthMat = patchCityMaterial(new MeshStandardMaterial({ vertexColors: true, roughness: 0.88 }), { key: 'ground', wet: true });
+    const plinthMat = patchCityMaterial(new MeshStandardMaterial({ vertexColors: true, roughness: 0.88 }), {
+      key: 'plinth',
+      wet: true,
+      surface: 'plinth',
+    });
     const plinth = new Mesh(buildPlinthGeometry(this.layout, this.terrain, new RNG(`${settings.seed}:plinth`)), plinthMat);
     plinth.receiveShadow = true;
     plinth.name = 'plinths';
     this.group.add(plinth);
 
     this.group.add(buildMarkings(this.layout, this.terrain));
+    const bikeSigns = buildBikeLaneSigns(this.layout, this.terrain);
+    this.textures.push(bikeSigns.texture);
+    this.group.add(bikeSigns.mesh);
 
-    // Buildings.
+    // Buildings (boxes + DTLA cylinders, pyramids, sail/sawtooth wedges & helipads).
     this.buildings = generateBuildings(this.layout, this.terrain, new RNG(`${settings.seed}:buildings`), settings.heightScale);
     this.group.add(this.buildBuildingMesh());
+    this.buildCylinderMeshes();
+    this.buildPyramidMesh();
+    this.buildWedgeMeshes();
+    this.buildHelipadMesh();
     this.group.add(this.buildTankMesh());
 
     const beaconGeo = new SphereGeometry(0.32, 8, 6);
@@ -113,30 +129,44 @@ export class City {
     this.group.add(
       props.lampPoles,
       props.lampHeads,
-      props.trunks,
-      props.crowns,
+      ...props.treeMeshes,
       props.benches,
       props.hydrants,
       props.bins,
     );
 
     this.signals = buildSignals(this.layout, this.terrain);
-    this.group.add(this.signals.poles, this.signals.heads);
+    this.group.add(
+      this.signals.poles,
+      this.signals.redHeads,
+      this.signals.yellowHeads,
+      this.signals.greenHeads,
+    );
 
     this.group.add(buildParkedCars(this.layout, this.terrain, new RNG(`${settings.seed}:parked`)));
 
     // Bake the street-light / neon spill maps and hand them to the shared uniforms.
-    const maps = bakeLightMaps(this.layout, props.lampPoints, signs);
+    const maps = bakeLightMaps(
+      this.layout,
+      props.lampPoints,
+      signs.filter((s) => !s.noSpill),
+    );
     this.textures.push(maps.lamp, maps.neon);
     cityUniforms.uLampMap.value = maps.lamp;
     cityUniforms.uNeonMap.value = maps.neon;
+    cityUniforms.uCityEdge.value = this.layout.edge;
     cityUniforms.uMapBounds.value.copy(maps.bounds);
 
     this.stats = {
       buildings: this.buildings.buildingCount,
-      instances: this.buildings.boxes.length,
+      instances:
+        this.buildings.boxes.length +
+        this.buildings.cylinders.length +
+        this.buildings.pyramids.length +
+        this.buildings.wedges.length +
+        this.buildings.helipads.length,
       lamps: props.lampPoints.length,
-      trees: props.trunks.count,
+      trees: props.treeCount,
     };
   }
 
@@ -166,6 +196,147 @@ export class City {
     mesh.computeBoundingSphere();
     mesh.name = 'buildings';
     return mesh;
+  }
+
+  private buildCylinderMeshes(): void {
+    const all = this.buildings.cylinders;
+    if (all.length === 0) return;
+
+    const winCyls = all.filter((c) => c.style > 0);
+    if (winCyls.length > 0) {
+      const geo = new CylinderGeometry(1, 1, 1, 28);
+      const aWin = new Float32Array(winCyls.length * 4);
+      const aWin2 = new Float32Array(winCyls.length * 4);
+      const mat = patchCityMaterial(new MeshStandardMaterial({ roughness: 0.56, metalness: 0.08 }), {
+        key: 'building-cyl',
+        cylWindows: true,
+      });
+      const mesh = new InstancedMesh(geo, mat, winCyls.length);
+      winCyls.forEach((c, i) => {
+        _m.compose(_p.set(c.x, c.y, c.z), _q.identity(), _s.set(c.r, c.h, c.r));
+        mesh.setMatrixAt(i, _m);
+        mesh.setColorAt(i, c.color);
+        aWin.set([c.groundY, c.floorH, c.style, c.seed], i * 4);
+        aWin2.set([c.cellW, c.occupancy, c.r, 0], i * 4);
+      });
+      geo.setAttribute('aWin', new InstancedBufferAttribute(aWin, 4));
+      geo.setAttribute('aWin2', new InstancedBufferAttribute(aWin2, 4));
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      mesh.computeBoundingSphere();
+      mesh.name = 'buildings-cyl';
+      this.group.add(mesh);
+    }
+
+    const solidCyls = all.filter((c) => c.style === 0);
+    if (solidCyls.length > 0) {
+      const geo = new CylinderGeometry(1, 1, 1, 24);
+      const mat = patchCityMaterial(new MeshStandardMaterial({ roughness: 0.78, metalness: 0.1 }), {
+        key: 'building-cyl-solid',
+      });
+      const mesh = new InstancedMesh(geo, mat, solidCyls.length);
+      solidCyls.forEach((c, i) => {
+        _m.compose(_p.set(c.x, c.y, c.z), _q.identity(), _s.set(c.r, c.h, c.r));
+        mesh.setMatrixAt(i, _m);
+        mesh.setColorAt(i, c.color);
+      });
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      mesh.computeBoundingSphere();
+      mesh.name = 'buildings-cyl-solid';
+      this.group.add(mesh);
+    }
+  }
+
+  private buildPyramidMesh(): void {
+    const pyramids = this.buildings.pyramids;
+    if (pyramids.length === 0) return;
+
+    const geo = new ConeGeometry(Math.SQRT1_2, 1, 4).rotateY(Math.PI / 4).toNonIndexed();
+    geo.computeVertexNormals();
+    const mat = patchCityMaterial(new MeshStandardMaterial({ roughness: 0.76, metalness: 0.08 }), {
+      key: 'building-pyramid',
+    });
+    const mesh = new InstancedMesh(geo, mat, pyramids.length);
+    pyramids.forEach((p, i) => {
+      _m.compose(_p.set(p.x, p.y, p.z), _q.identity(), _s.set(p.sx, p.sy, p.sz));
+      mesh.setMatrixAt(i, _m);
+      mesh.setColorAt(i, p.color);
+    });
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    mesh.computeBoundingSphere();
+    mesh.name = 'buildings-pyramid';
+    this.group.add(mesh);
+  }
+
+  private buildWedgeMeshes(): void {
+    const all = this.buildings.wedges;
+    if (all.length === 0) return;
+
+    const populate = (list: typeof all, key: string, glass: boolean): void => {
+      if (list.length === 0) return;
+      const geo = createUnitWedgeGeometry();
+      const mat = patchCityMaterial(
+        new MeshStandardMaterial({ roughness: glass ? 0.08 : 0.72, metalness: glass ? 0.22 : 0.12 }),
+        { key, glass },
+      );
+      const mesh = new InstancedMesh(geo, mat, list.length);
+      list.forEach((w, i) => {
+        _q.setFromAxisAngle(_yAxis, w.yaw);
+        _m.compose(_p.set(w.x, w.y, w.z), _q, _s.set(w.sx, w.sy, w.sz));
+        mesh.setMatrixAt(i, _m);
+        mesh.setColorAt(i, w.color);
+      });
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      mesh.computeBoundingSphere();
+      mesh.name = key;
+      this.group.add(mesh);
+    };
+
+    populate(all.filter((w) => w.glass), 'building-wedge-glass', true);
+    populate(all.filter((w) => !w.glass), 'building-wedge-solid', false);
+  }
+
+  private buildHelipadMesh(): void {
+    const pads = this.buildings.helipads;
+    if (pads.length === 0) return;
+
+    const baseGeo = new CylinderGeometry(1, 1.03, 0.22, 24);
+    const baseMat = patchCityMaterial(new MeshStandardMaterial({ color: '#2b3038', roughness: 0.85, metalness: 0.15 }), {
+      key: 'helipad-base',
+    });
+    const baseMesh = new InstancedMesh(baseGeo, baseMat, pads.length);
+
+    const tex = createHelipadTexture();
+    this.textures.push(tex);
+    const topGeo = new CircleGeometry(0.95, 24).rotateX(-Math.PI / 2);
+    const topMat = patchCityMaterial(
+      new MeshStandardMaterial({
+        map: tex,
+        roughness: 0.78,
+        metalness: 0.06,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
+      }),
+      { key: 'helipad-top' },
+    );
+    const topMesh = new InstancedMesh(topGeo, topMat, pads.length);
+
+    pads.forEach((h, i) => {
+      _m.compose(_p.set(h.x, h.y + 0.11, h.z), _q.identity(), _s.set(h.r, 1, h.r));
+      baseMesh.setMatrixAt(i, _m);
+      _m.compose(_p.set(h.x, h.y + 0.23, h.z), _q.identity(), _s.set(h.r, 1, h.r));
+      topMesh.setMatrixAt(i, _m);
+    });
+    baseMesh.castShadow = true;
+    baseMesh.receiveShadow = true;
+    topMesh.receiveShadow = true;
+    baseMesh.computeBoundingSphere();
+    topMesh.computeBoundingSphere();
+    this.group.add(baseMesh, topMesh);
   }
 
   private buildTankMesh(): InstancedMesh {
@@ -301,7 +472,7 @@ export class City {
     for (const bm of this.billboardMats) bm.color.setScalar(bbGlow);
     const blink = Math.sin(time * 2.4) > 0.55 ? 1 : 0.06;
     this.beaconMat.color.setRGB(blink * (1 + state.night * 5), blink * 0.08, blink * 0.03);
-    this.signals.headMat.color.setScalar(0.8 + state.night * 2.4);
+    this.signals.headMat.color.setScalar(0.95 + state.night * 2.0);
   }
 
   /* ------------------------------------------------------------ queries */
@@ -358,4 +529,79 @@ export class City {
     });
     this.textures.forEach((t) => t.dispose());
   }
+}
+
+/** Unit right-triangle prism in [-0.5, 0.5]^3: high vertical wall at z = -0.5 sloping down to z = +0.5. */
+function createUnitWedgeGeometry(): BufferGeometry {
+  const verts = new Float32Array([
+    // Back face (z = -0.5, normal -Z)
+    -0.5, -0.5, -0.5, -0.5, 0.5, -0.5, 0.5, 0.5, -0.5,
+    -0.5, -0.5, -0.5, 0.5, 0.5, -0.5, 0.5, -0.5, -0.5,
+    // Bottom face (y = -0.5, normal -Y)
+    -0.5, -0.5, -0.5, 0.5, -0.5, -0.5, 0.5, -0.5, 0.5,
+    -0.5, -0.5, -0.5, 0.5, -0.5, 0.5, -0.5, -0.5, 0.5,
+    // Sloped roof face (normal +(0, +1, +1))
+    -0.5, 0.5, -0.5, -0.5, -0.5, 0.5, 0.5, -0.5, 0.5,
+    -0.5, 0.5, -0.5, 0.5, -0.5, 0.5, 0.5, 0.5, -0.5,
+    // Left triangle (x = -0.5, normal -X)
+    -0.5, -0.5, -0.5, -0.5, -0.5, 0.5, -0.5, 0.5, -0.5,
+    // Right triangle (x = +0.5, normal +X)
+    0.5, -0.5, -0.5, 0.5, 0.5, -0.5, 0.5, -0.5, 0.5,
+  ]);
+  const geo = new BufferGeometry();
+  geo.setAttribute('position', new Float32BufferAttribute(verts, 3));
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/** Crisp 256x256 DTLA rooftop helipad texture with safety yellow ring and bold H marking. */
+function createHelipadTexture(): CanvasTexture {
+  const s = 256;
+  const c = document.createElement('canvas');
+  c.width = s;
+  c.height = s;
+  const ctx = c.getContext('2d') as CanvasRenderingContext2D;
+
+  ctx.fillStyle = '#2d323a';
+  ctx.fillRect(0, 0, s, s);
+
+  const cx = s * 0.5;
+  const cy = s * 0.5;
+
+  // Yellow outer safety ring
+  ctx.strokeStyle = '#f2c230';
+  ctx.lineWidth = 12;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 108, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Subtle dashed white inner ring
+  ctx.strokeStyle = 'rgba(235, 240, 246, 0.65)';
+  ctx.lineWidth = 4;
+  ctx.setLineDash([14, 12]);
+  ctx.beginPath();
+  ctx.arc(cx, cy, 84, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Crisp centered white 'H'
+  ctx.fillStyle = '#f4f7fa';
+  ctx.fillRect(cx - 42, cy - 52, 20, 104);
+  ctx.fillRect(cx + 22, cy - 52, 20, 104);
+  ctx.fillRect(cx - 26, cy - 11, 52, 22);
+
+  // Small perimeter heliport indicator lights
+  ctx.fillStyle = '#48f094';
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2;
+    ctx.beginPath();
+    ctx.arc(cx + Math.cos(a) * 119, cy + Math.sin(a) * 119, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  const tex = new CanvasTexture(c);
+  tex.colorSpace = SRGBColorSpace;
+  tex.anisotropy = 4;
+  tex.needsUpdate = true;
+  return tex;
 }

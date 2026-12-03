@@ -1,5 +1,6 @@
 import { Color } from 'three';
 import { CURB_HEIGHT } from '../config';
+import { clamp } from '../core/math';
 import { RNG } from '../core/rng';
 import { BILLBOARD_VARIANT_COUNT } from './billboards';
 import { CityLayout, Rect } from './layout';
@@ -16,11 +17,55 @@ export interface BoxSpec {
   color: Color;
   groundY: number;
   floorH: number;
-  style: number; // 0 none, 1 punched, 2 curtain, 3 ribbon
+  style: number; // 0 none, 1 punched, 2 curtain, 3 ribbon, 4 artdeco, 5 loft
   seed: number;
   cellW: number;
   occupancy: number;
   store: number;
+}
+
+export interface CylinderSpec {
+  x: number;
+  y: number;
+  z: number;
+  r: number;
+  h: number;
+  color: Color;
+  groundY: number;
+  floorH: number;
+  style: number; // 0 solid trim/drum, 2 glass curtain cylinder, 4 artdeco ribbed drum
+  seed: number;
+  cellW: number;
+  occupancy: number;
+}
+
+export interface PyramidSpec {
+  x: number;
+  y: number;
+  z: number;
+  sx: number;
+  sy: number;
+  sz: number;
+  color: Color;
+}
+
+export interface WedgeSpec {
+  x: number;
+  y: number;
+  z: number;
+  sx: number;
+  sy: number;
+  sz: number;
+  yaw: number;
+  color: Color;
+  glass: boolean;
+}
+
+export interface HelipadSpec {
+  x: number;
+  y: number;
+  z: number;
+  r: number;
 }
 
 export interface TankSpec {
@@ -42,6 +87,8 @@ export interface SignSpec {
   /** Ground point that receives the neon spill. */
   gx: number;
   gz: number;
+  /** True for high-rise crown light accents so they don't bake street puddles. */
+  noSpill?: boolean;
 }
 
 export interface BillboardSpec {
@@ -57,6 +104,10 @@ export interface BillboardSpec {
 
 export interface BuildingData {
   boxes: BoxSpec[];
+  cylinders: CylinderSpec[];
+  pyramids: PyramidSpec[];
+  wedges: WedgeSpec[];
+  helipads: HelipadSpec[];
   tanks: TankSpec[];
   beacons: { x: number; y: number; z: number }[];
   signs: SignSpec[];
@@ -71,15 +122,57 @@ interface Palette {
   style: number;
 }
 
+/** Architectural palettes inspired by Downtown Los Angeles districts. */
 const PALETTES: Record<string, Palette> = {
-  brick: { colors: ['#8b4a3a', '#7b3f31', '#9c5b45', '#6f4636', '#a0644d', '#5e3a30'], trim: ['#cfc3ae', '#b9ab95', '#3a3330'], style: 1 },
-  stone: { colors: ['#b9ac95', '#a99b85', '#c4b8a2', '#958a78', '#d1c6b0'], trim: ['#e2d9c8', '#857a69'], style: 1 },
-  concrete: { colors: ['#9b9b97', '#80838a', '#b1afa9', '#6d7074', '#8e8a84'], trim: ['#c9c7c1', '#55585c'], style: 3 },
-  glass: { colors: ['#3b4a57', '#2d3b48', '#4a5662', '#28343d', '#3d4f5c', '#30404a'], trim: ['#8fa0ad', '#1e262c'], style: 2 },
-  modern: { colors: ['#d8d6d0', '#e6e2da', '#c9ccd0', '#bfc4c8'], trim: ['#5f6b75', '#9aa3aa'], style: 2 },
+  decoTurquoise: {
+    colors: ['#2a8c8a', '#359c96', '#24787a', '#318f8a'],
+    trim: ['#deb13c', '#cfa13a', '#e8c45e'],
+    style: 4,
+  },
+  civicIvory: {
+    colors: ['#e4ded0', '#d8d0be', '#ede8dc', '#cbc2ae'],
+    trim: ['#a38c67', '#efeae0', '#8d7a5b'],
+    style: 4,
+  },
+  sunsetStucco: {
+    colors: ['#d49b6a', '#c87952', '#d8c2a0', '#b85d47', '#dfc9a8', '#c98862'],
+    trim: ['#efe6d6', '#7a4434', '#d8c3a5'],
+    style: 1,
+  },
+  bronzeGlass: {
+    colors: ['#4d3e35', '#5c4a3e', '#3e332c', '#665344'],
+    trim: ['#241d19', '#9f8872'],
+    style: 2,
+  },
+  blueGlass: {
+    colors: ['#355068', '#42627c', '#2b4458', '#375c6c'],
+    trim: ['#b8c5cf', '#1c2630'],
+    style: 2,
+  },
+  darkMirror: {
+    colors: ['#24313f', '#1d2835', '#2c3a48', '#202b36'],
+    trim: ['#8d9aa6', '#151c24'],
+    style: 2,
+  },
+  brickLoft: {
+    colors: ['#8f4837', '#7d3e30', '#a15a43', '#6e4434', '#96543e'],
+    trim: ['#2c2a2a', '#d2c5b0', '#484340'],
+    style: 5,
+  },
+  graniteModern: {
+    colors: ['#9e938c', '#b7aba3', '#867e79', '#a8988e'],
+    trim: ['#3c393c', '#d2cac3'],
+    style: 3,
+  },
+  whiteModern: {
+    colors: ['#e6e3dc', '#d8dade', '#edeae2', '#c9cfd4'],
+    trim: ['#363e47', '#8f99a3'],
+    style: 2,
+  },
 };
 
 const NEON = ['#ff2bd6', '#20e3ff', '#ff3b3b', '#ffb21a', '#8a5cff', '#39ff88', '#ff6a1f', '#00a2ff'];
+const AWNING_COLORS = ['#9e2a2b', '#1e5f50', '#26466d', '#c47b27', '#4a325c', '#b54534'];
 
 interface Sides {
   n: boolean;
@@ -87,6 +180,8 @@ interface Sides {
   w: boolean;
   e: boolean;
 }
+
+type CardDir = 'n' | 's' | 'w' | 'e';
 
 function splitLot(r: Rect, rng: RNG, minSize: number, depth: number, maxDepth: number, out: Rect[]): void {
   const w = r.x1 - r.x0;
@@ -111,11 +206,23 @@ function splitLot(r: Rect, rng: RNG, minSize: number, depth: number, maxDepth: n
 
 class BuildingWriter {
   boxes: BoxSpec[] = [];
+  cylinders: CylinderSpec[] = [];
+  pyramids: PyramidSpec[] = [];
+  wedges: WedgeSpec[] = [];
+  helipads: HelipadSpec[] = [];
   tanks: TankSpec[] = [];
   beacons: { x: number; y: number; z: number }[] = [];
   signs: SignSpec[] = [];
   billboards: BillboardSpec[] = [];
   count = 0;
+
+  private landmarks = {
+    usbank: 0,
+    wilshire: 0,
+    bonaventure: 0,
+    cityhall: 0,
+    eastern: 0,
+  };
 
   constructor(private readonly terrain: TerrainField, private readonly heightScale: number) {}
 
@@ -154,172 +261,793 @@ class BuildingWriter {
     this.box(r, y0, y1, color, -1000, 3.5, 0, 0, 3, 0, 0);
   }
 
-  /** Generate one building on a parcel. */
+  private cylinder(
+    cx: number,
+    cz: number,
+    r: number,
+    y0: number,
+    y1: number,
+    color: Color,
+    groundY: number,
+    floorH: number,
+    style: number,
+    seed: number,
+    cellW: number,
+    occupancy: number,
+  ): void {
+    this.cylinders.push({
+      x: cx,
+      y: (y0 + y1) * 0.5,
+      z: cz,
+      r,
+      h: y1 - y0,
+      color,
+      groundY,
+      floorH,
+      style,
+      seed,
+      cellW,
+      occupancy,
+    });
+  }
+
+  private plainCylinder(cx: number, cz: number, r: number, y0: number, y1: number, color: Color): void {
+    this.cylinder(cx, cz, r, y0, y1, color, -1000, 3.5, 0, 0, 2, 0);
+  }
+
+  private pyramid(r: Rect, y0: number, y1: number, color: Color): void {
+    this.pyramids.push({
+      x: (r.x0 + r.x1) * 0.5,
+      y: (y0 + y1) * 0.5,
+      z: (r.z0 + r.z1) * 0.5,
+      sx: r.x1 - r.x0,
+      sy: y1 - y0,
+      sz: r.z1 - r.z0,
+      color,
+    });
+  }
+
+  /** Place a sloped wedge spanning rect `r` from `y0` up to `y1`, with high peak along `highEdge`. */
+  private wedgeFit(r: Rect, y0: number, y1: number, highEdge: CardDir, color: Color, glass: boolean): void {
+    const rw = r.x1 - r.x0;
+    const rd = r.z1 - r.z0;
+    const cx = (r.x0 + r.x1) * 0.5;
+    const cz = (r.z0 + r.z1) * 0.5;
+    const yaw = highEdge === 'n' ? 0 : highEdge === 's' ? Math.PI : highEdge === 'w' ? Math.PI / 2 : -Math.PI / 2;
+    const swapXZ = highEdge === 'w' || highEdge === 'e';
+    this.wedges.push({
+      x: cx,
+      y: (y0 + y1) * 0.5,
+      z: cz,
+      sx: swapXZ ? rd : rw,
+      sy: y1 - y0,
+      sz: swapXZ ? rw : rd,
+      yaw,
+      color,
+      glass,
+    });
+  }
+
+  private addParapet(r: Rect, roofY: number, height: number, trim: Color): void {
+    const th = 0.34;
+    this.plain({ x0: r.x0, z0: r.z0, x1: r.x1, z1: r.z0 + th }, roofY, roofY + height, trim);
+    this.plain({ x0: r.x0, z0: r.z1 - th, x1: r.x1, z1: r.z1 }, roofY, roofY + height, trim);
+    this.plain({ x0: r.x0, z0: r.z0 + th, x1: r.x0 + th, z1: r.z1 - th }, roofY, roofY + height, trim);
+    this.plain({ x0: r.x1 - th, z0: r.z0 + th, x1: r.x1, z1: r.z1 - th }, roofY, roofY + height, trim);
+  }
+
+  private addHelipad(cx: number, cz: number, roofY: number, maxHalfExtent: number): void {
+    const r = clamp(maxHalfExtent * 0.64, 2.7, 5.6);
+    this.helipads.push({ x: cx, y: roofY, z: cz, r });
+  }
+
+  /** Four glowing strip accents wrapping a rectangular skyscraper crown. */
+  private addCrownLightRing(r: Rect, y: number, color: Color, thickness = 0.36): void {
+    const rw = r.x1 - r.x0;
+    const rd = r.z1 - r.z0;
+    const cx = (r.x0 + r.x1) * 0.5;
+    const cz = (r.z0 + r.z1) * 0.5;
+    const d = 0.16;
+    this.pushSign(cx, y, r.z0 - d * 0.4, rw + d, thickness, d, color, cx, cz, true);
+    this.pushSign(cx, y, r.z1 + d * 0.4, rw + d, thickness, d, color, cx, cz, true);
+    this.pushSign(r.x0 - d * 0.4, y, cz, d, thickness, rd + d, color, cx, cz, true);
+    this.pushSign(r.x1 + d * 0.4, y, cz, d, thickness, rd + d, color, cx, cz, true);
+  }
+
+  /** Projecting vertical facade pilasters (Art Deco / exoskeleton ribs). */
+  private addPilasters(r: Rect, y0: number, y1: number, color: Color, spacing = 3.2): void {
+    const rw = r.x1 - r.x0;
+    const rd = r.z1 - r.z0;
+    const pw = 0.46;
+    const pd = 0.28;
+    const nx = Math.max(2, Math.round(rw / spacing));
+    const nz = Math.max(2, Math.round(rd / spacing));
+    for (let i = 0; i <= nx; i++) {
+      const px = r.x0 + (rw * i) / nx;
+      this.plain({ x0: px - pw * 0.5, x1: px + pw * 0.5, z0: r.z0 - pd, z1: r.z0 + 0.04 }, y0, y1, color);
+      this.plain({ x0: px - pw * 0.5, x1: px + pw * 0.5, z0: r.z1 - 0.04, z1: r.z1 + pd }, y0, y1, color);
+    }
+    for (let j = 1; j < nz; j++) {
+      const pz = r.z0 + (rd * j) / nz;
+      this.plain({ x0: r.x0 - pd, x1: r.x0 + 0.04, z0: pz - pw * 0.5, z1: pz + pw * 0.5 }, y0, y1, color);
+      this.plain({ x0: r.x1 - 0.04, x1: r.x1 + pd, z0: pz - pw * 0.5, z1: pz + pw * 0.5 }, y0, y1, color);
+    }
+  }
+
+  /** Stacked projecting South Park residential balcony slabs every 2 floors. */
+  private addBalconies(
+    r: Rect,
+    groundY: number,
+    floorH: number,
+    startFloor: number,
+    endFloor: number,
+    sides: Sides,
+    color: Color,
+  ): void {
+    const overhang = 0.62;
+    const slabH = 0.24;
+    const margin = 0.8;
+    const anyStreet = sides.n || sides.s || sides.e || sides.w;
+    const doN = sides.n || !anyStreet;
+    const doS = sides.s || !anyStreet;
+    const doW = sides.w || !anyStreet;
+    const doE = sides.e || !anyStreet;
+
+    for (let f = startFloor; f <= endFloor; f += 2) {
+      const sy = groundY + f * floorH;
+      if (r.x1 - r.x0 > margin * 2 + 2) {
+        if (doN) this.plain({ x0: r.x0 + margin, x1: r.x1 - margin, z0: r.z0 - overhang, z1: r.z0 + 0.05 }, sy, sy + slabH, color);
+        if (doS) this.plain({ x0: r.x0 + margin, x1: r.x1 - margin, z0: r.z1 - 0.05, z1: r.z1 + overhang }, sy, sy + slabH, color);
+      }
+      if (r.z1 - r.z0 > margin * 2 + 2) {
+        if (doW) this.plain({ x0: r.x0 - overhang, x1: r.x0 + 0.05, z0: r.z0 + margin, z1: r.z1 - margin }, sy, sy + slabH, color);
+        if (doE) this.plain({ x0: r.x1 - 0.05, x1: r.x1 + overhang, z0: r.z0 + margin, z1: r.z1 - margin }, sy, sy + slabH, color);
+      }
+    }
+  }
+
+  /** Colorful ground-floor street retail canopies / awnings. */
+  private addAwnings(r: Rect, groundY: number, floorH: number, sides: Sides, rng: RNG): void {
+    const col = new Color(rng.pick(AWNING_COLORS)).offsetHSL(0, rng.range(-0.04, 0.04), rng.range(-0.04, 0.04));
+    const y0 = groundY + floorH * 0.90;
+    const y1 = y0 + 0.34;
+    const depth = 0.95;
+    const inset = 0.65;
+    if (sides.n && r.x1 - r.x0 > 4) this.plain({ x0: r.x0 + inset, x1: r.x1 - inset, z0: r.z0 - depth, z1: r.z0 + 0.04 }, y0, y1, col);
+    if (sides.s && r.x1 - r.x0 > 4) this.plain({ x0: r.x0 + inset, x1: r.x1 - inset, z0: r.z1 - 0.04, z1: r.z1 + depth }, y0, y1, col);
+    if (sides.w && r.z1 - r.z0 > 4) this.plain({ x0: r.x0 - depth, x1: r.x0 + 0.04, z0: r.z0 + inset, z1: r.z1 - inset }, y0, y1, col);
+    if (sides.e && r.z1 - r.z0 > 4) this.plain({ x0: r.x1 - 0.04, x1: r.x1 + depth, z0: r.z0 + inset, z1: r.z1 - inset }, y0, y1, col);
+  }
+
+  private addStandardRoofProps(
+    rect: Rect,
+    roofY: number,
+    floors: number,
+    style: number,
+    rng: RNG,
+    allowHelipad: boolean,
+  ): { mechTop: number; hasTankOrHelipad: boolean } {
+    const rw = rect.x1 - rect.x0;
+    const rd = rect.z1 - rect.z0;
+    const cx = (rect.x0 + rect.x1) * 0.5;
+    const cz = (rect.z0 + rect.z1) * 0.5;
+    const mech = new Color('#5d6064').offsetHSL(0, 0, rng.range(-0.05, 0.05));
+    let mechTop = roofY;
+    let hasTankOrHelipad = false;
+
+    if (allowHelipad && floors >= 17 && rw >= 8.5 && rd >= 8.5 && rng.chance(0.55)) {
+      this.addHelipad(cx, cz, roofY, Math.min(rw, rd) * 0.5 - 1.0);
+      this.beacons.push({ x: rect.x0 + 0.7, y: roofY + 0.8, z: rect.z0 + 0.7 });
+      hasTankOrHelipad = true;
+    } else if (floors > 8 && rw > 7 && rd > 7) {
+      const ix = rw * rng.range(0.18, 0.30);
+      const iz = rd * rng.range(0.18, 0.30);
+      const ph = rng.range(2.2, 4.4);
+      const pr = { x0: rect.x0 + ix, x1: rect.x1 - ix, z0: rect.z0 + iz, z1: rect.z1 - iz };
+      this.plain(pr, roofY, roofY + ph, style === 2 ? new Color('#22292f') : mech);
+      mechTop = roofY + ph;
+      if (floors >= 24 && rng.chance(0.45)) {
+        const ah = rng.range(6, 15);
+        this.plain({ x0: cx - 0.18, x1: cx + 0.18, z0: cz - 0.18, z1: cz + 0.18 }, mechTop, mechTop + ah, new Color('#3a3d42'));
+        this.beacons.push({ x: cx, y: mechTop + ah + 0.25, z: cz });
+      } else if (floors >= 18) {
+        this.beacons.push({ x: cx, y: mechTop + 0.4, z: cz });
+      }
+    }
+
+    if (!hasTankOrHelipad) {
+      const nBoxes = rng.int(0, Math.min(4, Math.floor((rw * rd) / 42)));
+      for (let b = 0; b < nBoxes; b++) {
+        const bw = rng.range(1.2, 3.2);
+        const bd = rng.range(1.2, 3.2);
+        if (rw < bw + 2.4 || rd < bd + 2.4) continue;
+        const bx = rng.range(rect.x0 + 1.2, rect.x1 - 1.2 - bw);
+        const bz = rng.range(rect.z0 + 1.2, rect.z1 - 1.2 - bd);
+        this.plain({ x0: bx, x1: bx + bw, z0: bz, z1: bz + bd }, roofY, roofY + rng.range(0.7, 2.0), mech);
+      }
+      if (floors >= 4 && floors <= 18 && style !== 2 && rng.chance(0.36) && rw > 6 && rd > 6) {
+        const r = rng.range(1.15, 1.65);
+        const tx = rng.range(rect.x0 + r + 0.9, rect.x1 - r - 0.9);
+        const tz = rng.range(rect.z0 + r + 0.9, rect.z1 - r - 0.9);
+        this.tanks.push({ x: tx, y: roofY, z: tz, r, h: rng.range(3.6, 4.7) });
+        hasTankOrHelipad = true;
+      }
+    }
+    return { mechTop, hasTankOrHelipad };
+  }
+
+  /** Generate one DTLA-inspired building on a parcel. */
   building(p: Rect, sides: Sides, density: number, rng: RNG): Rect {
     this.count++;
     const w = p.x1 - p.x0;
     const d = p.z1 - p.z0;
+    const minSide = Math.min(w, d);
+    const maxSide = Math.max(w, d);
+    const cx = (p.x0 + p.x1) * 0.5;
+    const cz = (p.z0 + p.z1) * 0.5;
     const roll = rng.next();
+
     let floors = Math.round(2 + rng.next() * 4 + Math.pow(density, 1.5) * (3 + Math.pow(roll, 1.7) * 50) * this.heightScale);
-    floors = Math.max(1, Math.min(floors, Math.round(Math.min(w, d) * 2.8 * Math.max(1, this.heightScale))));
+    floors = Math.max(1, Math.min(floors, Math.round(minSide * 2.8 * Math.max(1, this.heightScale))));
 
-    let paletteKey: string;
-    if (floors >= 22) paletteKey = rng.weighted(['glass', 'modern', 'concrete', 'stone'], [0.5, 0.2, 0.18, 0.12]);
-    else if (floors >= 9) paletteKey = rng.weighted(['brick', 'stone', 'concrete', 'glass', 'modern'], [0.25, 0.22, 0.25, 0.18, 0.1]);
-    else paletteKey = rng.weighted(['brick', 'stone', 'concrete', 'modern'], [0.45, 0.25, 0.22, 0.08]);
-    const pal = PALETTES[paletteKey];
-    const style = pal.style;
-    const color = new Color(rng.pick(pal.colors)).offsetHSL(0, rng.range(-0.03, 0.03), rng.range(-0.04, 0.04));
-    const trim = new Color(rng.pick(pal.trim));
-    const floorH = style === 2 ? rng.range(3.7, 4.2) : rng.range(3.15, 3.6);
-    const cellW = style === 2 ? rng.range(1.5, 2.1) : style === 1 ? rng.range(2.7, 3.5) : rng.range(2.6, 3.4);
-    const occupancy = rng.range(0.55, 1.25);
-    const seed = rng.range(0, 1000);
     const hasStreet = sides.n || sides.s || sides.e || sides.w;
-    const store = hasStreet && (density > 0.25 || rng.chance(0.4)) ? 1 : 0;
-
+    const store = hasStreet && (density > 0.25 || rng.chance(0.45)) ? 1 : 0;
     const t = this.terrain;
     const hs = [t.height(p.x0, p.z0), t.height(p.x1, p.z0), t.height(p.x0, p.z1), t.height(p.x1, p.z1)];
-    const gMax = Math.max(...hs) + CURB_HEIGHT;
-    const gMin = Math.min(...hs) + CURB_HEIGHT;
-    const groundY = gMax;
-    const baseBottom = gMin - 1.2;
+    const groundY = Math.max(...hs) + CURB_HEIGHT;
+    const baseBottom = Math.min(...hs) - 1.2;
 
-    // ---- tier plan
-    let tiers = floors >= 26 ? rng.int(2, 4) : floors >= 10 ? rng.int(1, 3) : rng.chance(0.25) ? 2 : 1;
-    tiers = Math.min(tiers, floors);
-    const podium = floors >= 14 && rng.chance(0.45);
-    const tierFloors: number[] = [];
-    if (podium) {
-      const pf = Math.min(floors - 1, rng.int(2, 5));
-      tierFloors.push(pf);
-      const rest = floors - pf;
-      const extra = Math.max(1, tiers - 1);
-      splitFloors(rest, extra, rng, tierFloors);
+    const pickColors = (key: string) => {
+      const pal = PALETTES[key];
+      return {
+        pal,
+        color: new Color(rng.pick(pal.colors)).offsetHSL(0, rng.range(-0.03, 0.03), rng.range(-0.04, 0.04)),
+        trim: new Color(rng.pick(pal.trim)),
+      };
+    };
+
+    // Select Downtown LA architectural archetype based on floors, lot proportions & rarity
+    type Archetype = 'usbank' | 'wilshire' | 'bonaventure' | 'artdeco' | 'bunkerhill' | 'southpark' | 'broadway' | 'artsdistrict';
+    let archetype: Archetype;
+    if (floors >= 21 && minSide >= 12) {
+      if (this.landmarks.usbank === 0) archetype = 'usbank';
+      else if (this.landmarks.wilshire === 0) archetype = 'wilshire';
+      else if (this.landmarks.bonaventure === 0) archetype = 'bonaventure';
+      else if (this.landmarks.cityhall === 0) archetype = 'artdeco';
+      else archetype = rng.weighted(['wilshire', 'usbank', 'bonaventure', 'artdeco', 'bunkerhill'], [0.22, 0.16, 0.16, 0.18, 0.28]);
+    } else if (floors >= 14 && minSide >= 10) {
+      if (this.landmarks.eastern === 0) archetype = 'artdeco';
+      else archetype = rng.weighted(['bunkerhill', 'artdeco', 'southpark', 'wilshire'], [0.40, 0.24, 0.24, 0.12]);
+    } else if (floors >= 9) {
+      archetype = rng.weighted(['bunkerhill', 'southpark', 'broadway', 'artdeco'], [0.34, 0.30, 0.24, 0.12]);
+    } else if (floors >= 5) {
+      archetype = rng.weighted(['southpark', 'broadway', 'artsdistrict'], [0.30, 0.42, 0.28]);
     } else {
-      splitFloors(floors, tiers, rng, tierFloors);
+      archetype = rng.weighted(['artsdistrict', 'broadway'], [0.64, 0.36]);
     }
 
-    let rect: Rect = { ...p };
-    let bottom = baseBottom;
-    let floorTop = 0;
-    let top = groundY;
-    for (let k = 0; k < tierFloors.length; k++) {
-      floorTop += tierFloors[k];
-      const last = k === tierFloors.length - 1;
-      top = groundY + floorTop * floorH + (last ? 0.7 : 0.25);
-      this.box(rect, bottom, top, color, groundY, floorH, style, seed + k * 0.37, cellW, occupancy, k === 0 ? store : 0);
-      if (!last) {
-        this.plain(expand(rect, 0.28), top - 0.05, top + 0.38, trim);
-        const sb = podium && k === 0 ? rng.range(2.5, 6) : rng.range(1.0, 3.6);
-        const next: Rect = {
-          x0: rect.x0 + sb * rng.range(0.3, 1.2),
-          x1: rect.x1 - sb * rng.range(0.3, 1.2),
-          z0: rect.z0 + sb * rng.range(0.3, 1.2),
-          z1: rect.z1 - sb * rng.range(0.3, 1.2),
-        };
-        if (next.x1 - next.x0 < 5 || next.z1 - next.z0 < 5) {
-          // Too slender: cap here.
-          top += 0.38;
-          break;
+    const seed = rng.range(0, 1000);
+    const occupancy = rng.range(0.55, 1.25);
+
+    // State used by street billboards/signage afterward
+    let roofRect: Rect = { ...p };
+    let roofY = groundY;
+    let allowRoofBillboard = false;
+    let facadeRect: Rect = { ...p };
+    let facadeFloors = 0;
+    let facadeFloorH = 3.5;
+
+    if (archetype === 'usbank') {
+      // ---- US BANK TOWER / LIBRARY TOWER: Cruciform stepped limestone tower + concentric cylindrical crown + helipad ----
+      this.landmarks.usbank++;
+      const { color, trim } = pickColors(rng.chance(0.6) ? 'civicIvory' : 'graniteModern');
+      const floorH = rng.range(3.55, 3.85);
+      const cellW = rng.range(2.2, 2.7);
+      const baseFloors = Math.round(floors * 0.56);
+      const midFloors = Math.round(floors * 0.22);
+      const upperFloors = Math.max(4, floors - baseFloors - midFloors);
+
+      // Stepped cruciform base shaft
+      const notch = minSide * 0.12;
+      const baseTop = groundY + baseFloors * floorH;
+      const armX: Rect = { x0: p.x0, x1: p.x1, z0: p.z0 + notch, z1: p.z1 - notch };
+      const armZ: Rect = { x0: p.x0 + notch, x1: p.x1 - notch, z0: p.z0, z1: p.z1 };
+      this.box(armX, baseBottom, baseTop, color, groundY, floorH, 4, seed, cellW, occupancy, store);
+      this.box(armZ, baseBottom, baseTop, color, groundY, floorH, 4, seed + 0.19, cellW, occupancy, store);
+      this.plain(expand(armX, 0.2), baseTop - 0.1, baseTop + 0.4, trim);
+
+      // Middle square setback
+      const midInset = minSide * 0.16;
+      const midRect: Rect = { x0: p.x0 + midInset, x1: p.x1 - midInset, z0: p.z0 + midInset, z1: p.z1 - midInset };
+      const midTop = baseTop + midFloors * floorH;
+      this.box(midRect, baseTop + 0.3, midTop, color, groundY, floorH, 4, seed + 0.41, cellW, occupancy, 0);
+      this.plain(expand(midRect, 0.22), midTop - 0.1, midTop + 0.45, trim);
+
+      // Two stepped cylindrical upper drums (signature US Bank crown!)
+      const r1 = (minSide - midInset * 2) * 0.48;
+      const drum1Floors = Math.max(2, Math.round(upperFloors * 0.6));
+      const drum2Floors = Math.max(2, upperFloors - drum1Floors);
+      const drum1Top = midTop + drum1Floors * floorH;
+      this.cylinder(cx, cz, r1, midTop + 0.35, drum1Top, color, groundY, floorH, 4, seed + 0.7, cellW, occupancy);
+      this.plainCylinder(cx, cz, r1 + 0.25, drum1Top - 0.1, drum1Top + 0.4, trim);
+
+      const r2 = r1 * 0.76;
+      const drum2Top = drum1Top + drum2Floors * floorH;
+      const glassCrownCol = new Color('#7aa6be');
+      this.cylinder(cx, cz, r2, drum1Top + 0.3, drum2Top, glassCrownCol, groundY, floorH, 2, seed + 1.1, 1.8, occupancy * 1.15);
+      this.plainCylinder(cx, cz, r2 + 0.22, drum2Top - 0.1, drum2Top + 0.45, trim);
+
+      // Glowing illuminated crown band + rooftop helipad
+      const crownBox: Rect = { x0: cx - r2 * 0.72, x1: cx + r2 * 0.72, z0: cz - r2 * 0.72, z1: cz + r2 * 0.72 };
+      this.addCrownLightRing(crownBox, drum2Top - 0.5, new Color('#dff6ff'), 0.45);
+      this.addHelipad(cx, cz, drum2Top + 0.45, r2 * 0.92);
+      this.beacons.push({ x: cx + r2 * 0.65, y: drum2Top + 0.9, z: cz + r2 * 0.65 });
+
+      roofY = drum2Top + 0.45;
+      facadeRect = armX;
+      facadeFloors = baseFloors;
+      facadeFloorH = floorH;
+    } else if (archetype === 'wilshire') {
+      // ---- WILSHIRE GRAND: Broad podium + sleek blue glass tower + slanted glass sail crown + glowing ridge + tall spire ----
+      this.landmarks.wilshire++;
+      const { color, trim } = pickColors('blueGlass');
+      const floorH = rng.range(3.75, 4.15);
+      const cellW = rng.range(1.6, 2.0);
+      const podiumFloors = rng.int(3, 4);
+      const podTop = groundY + podiumFloors * floorH;
+      this.box(p, baseBottom, podTop, new Color('#293440'), groundY, floorH, 2, seed, 1.8, occupancy, store);
+      this.plain(expand(p, 0.26), podTop - 0.05, podTop + 0.4, trim);
+      if (store) this.addAwnings(p, groundY, floorH, sides, rng);
+
+      const inset = minSide * 0.12;
+      const shaft: Rect = { x0: p.x0 + inset, x1: p.x1 - inset, z0: p.z0 + inset * 0.85, z1: p.z1 - inset * 0.85 };
+      const shaftFloors = Math.max(12, floors - podiumFloors);
+      const shaftTop = podTop + shaftFloors * floorH;
+      this.box(shaft, podTop + 0.3, shaftTop, color, groundY, floorH, 2, seed + 0.35, cellW, occupancy, 0);
+
+      // Slanted architectural glass sail crown + vertical glowing spine + tall offset spire
+      const sw = shaft.x1 - shaft.x0;
+      const sd = shaft.z1 - shaft.z0;
+      const longAlongX = sw >= sd;
+      const highDir: CardDir = longAlongX ? (rng.chance(0.5) ? 'w' : 'e') : (rng.chance(0.5) ? 'n' : 's');
+      const sailH = clamp(Math.max(sw, sd) * 0.72, 9.5, 17.5);
+      const sailTop = shaftTop + sailH;
+      this.wedgeFit(shaft, shaftTop, sailTop, highDir, new Color('#587e9e'), true);
+
+      // Illuminated cyan LED ridge strip along the sail high-peak
+      const ridgeCol = new Color('#5fe3ff');
+      const ridgeX = highDir === 'w' ? shaft.x0 : highDir === 'e' ? shaft.x1 : (shaft.x0 + shaft.x1) * 0.5;
+      const ridgeZ = highDir === 'n' ? shaft.z0 : highDir === 's' ? shaft.z1 : (shaft.z0 + shaft.z1) * 0.5;
+      const ridgeSX = longAlongX ? 0.34 : sw * 0.86;
+      const ridgeSZ = longAlongX ? sd * 0.86 : 0.34;
+      this.pushSign(ridgeX, shaftTop + sailH * 0.5, ridgeZ, ridgeSX, sailH * 0.92, ridgeSZ, ridgeCol, cx, cz, true);
+      this.addCrownLightRing(shaft, shaftTop + 0.1, ridgeCol, 0.35);
+
+      // Slender offset architectural spire on the high side
+      const spireBaseX = highDir === 'w' ? shaft.x0 + 1.1 : highDir === 'e' ? shaft.x1 - 1.1 : cx;
+      const spireBaseZ = highDir === 'n' ? shaft.z0 + 1.1 : highDir === 's' ? shaft.z1 - 1.1 : cz;
+      const spireH = rng.range(12, 19);
+      this.plain(
+        { x0: spireBaseX - 0.24, x1: spireBaseX + 0.24, z0: spireBaseZ - 0.24, z1: spireBaseZ + 0.24 },
+        sailTop - 1.5,
+        sailTop + spireH,
+        new Color('#c8d4de'),
+      );
+      this.beacons.push({ x: spireBaseX, y: sailTop + spireH + 0.25, z: spireBaseZ });
+
+      roofY = sailTop + spireH;
+      facadeRect = p;
+      facadeFloors = podiumFloors;
+      facadeFloorH = floorH;
+    } else if (archetype === 'bonaventure') {
+      // ---- WESTIN BONAVENTURE: Broad dark podium + 1 central & 4 flanking reflective glass cylinders ----
+      this.landmarks.bonaventure++;
+      const { color, trim } = pickColors(rng.chance(0.55) ? 'darkMirror' : 'bronzeGlass');
+      const floorH = rng.range(3.6, 4.0);
+      const cellW = rng.range(1.5, 1.9);
+      const podFloors = rng.int(3, 5);
+      const podTop = groundY + podFloors * floorH;
+      this.box(p, baseBottom, podTop, new Color('#2b2f36'), groundY, floorH, 2, seed, 2.0, occupancy, store);
+      this.plain(expand(p, 0.25), podTop - 0.06, podTop + 0.42, trim);
+
+      const towFloors = Math.max(12, floors - podFloors);
+      const centerTop = podTop + towFloors * floorH;
+      const centerR = clamp(minSide * 0.255, 3.2, 6.4);
+      this.cylinder(cx, cz, centerR, podTop + 0.3, centerTop, color, groundY, floorH, 2, seed + 0.2, cellW, occupancy);
+      this.plainCylinder(cx, cz, centerR + 0.18, centerTop - 0.1, centerTop + 0.5, trim);
+      this.plainCylinder(cx, cz, centerR * 0.58, centerTop + 0.5, centerTop + 2.2, new Color('#222830'));
+      this.beacons.push({ x: cx, y: centerTop + 2.45, z: cz });
+
+      // 4 flanking corner cylinders
+      const flankR = clamp(minSide * 0.205, 2.5, 5.1);
+      const flankHScale = rng.range(0.74, 0.84);
+      const flankTop = podTop + Math.round(towFloors * flankHScale) * floorH;
+      const dx = w * 0.5 - flankR - 0.35;
+      const dz = d * 0.5 - flankR - 0.35;
+      const corners: [number, number][] = [
+        [cx - dx, cz - dz],
+        [cx + dx, cz - dz],
+        [cx - dx, cz + dz],
+        [cx + dx, cz + dz],
+      ];
+      corners.forEach(([fx, fz], idx) => {
+        this.cylinder(fx, fz, flankR, podTop + 0.3, flankTop, color, groundY, floorH, 2, seed + 0.5 + idx * 0.17, cellW, occupancy);
+        this.plainCylinder(fx, fz, flankR + 0.16, flankTop - 0.1, flankTop + 0.4, trim);
+        this.plainCylinder(fx, fz, flankR * 0.52, flankTop + 0.4, flankTop + 1.5, new Color('#20252c'));
+      });
+
+      roofY = centerTop + 2.2;
+      facadeRect = p;
+      facadeFloors = podFloors;
+      facadeFloorH = floorH;
+    } else if (archetype === 'artdeco') {
+      // ---- LA CITY HALL / EASTERN COLUMBIA ART DECO ZIGGURAT: Limestone or turquoise/gold stepped ziggurat + pilasters + pyramid crown ----
+      const useTurquoise = this.landmarks.eastern === 0 || (this.landmarks.cityhall > 0 && rng.chance(0.45));
+      if (useTurquoise) this.landmarks.eastern++;
+      else this.landmarks.cityhall++;
+
+      const { color, trim } = pickColors(useTurquoise ? 'decoTurquoise' : 'civicIvory');
+      const floorH = rng.range(3.35, 3.7);
+      const cellW = rng.range(2.2, 2.8);
+
+      const podFloors = Math.min(floors - 3, rng.int(3, 5));
+      const midFloors = Math.max(3, Math.round((floors - podFloors) * 0.42));
+      const shaftFloors = Math.max(4, floors - podFloors - midFloors);
+
+      // Ornate podium + cornice + street awnings
+      const podTop = groundY + podFloors * floorH;
+      this.box(p, baseBottom, podTop, color, groundY, floorH, 4, seed, cellW, occupancy, store);
+      this.plain(expand(p, 0.32), podTop - 0.08, podTop + 0.48, trim);
+      if (store) this.addAwnings(p, groundY, floorH, sides, rng);
+
+      // Middle shoulder tier + vertical pilasters
+      const sb1 = minSide * 0.13;
+      const midR: Rect = { x0: p.x0 + sb1, x1: p.x1 - sb1, z0: p.z0 + sb1, z1: p.z1 - sb1 };
+      const midTop = podTop + midFloors * floorH;
+      this.box(midR, podTop + 0.35, midTop, color, groundY, floorH, 4, seed + 0.3, cellW, occupancy, 0);
+      this.addPilasters(midR, podTop + 0.45, midTop, trim, 3.4);
+      this.plain(expand(midR, 0.26), midTop - 0.06, midTop + 0.42, trim);
+
+      // Upper slender tower + pilasters
+      const sb2 = minSide * 0.12;
+      const topR: Rect = { x0: midR.x0 + sb2, x1: midR.x1 - sb2, z0: midR.z0 + sb2, z1: midR.z1 - sb2 };
+      const topTop = midTop + shaftFloors * floorH;
+      this.box(topR, midTop + 0.35, topTop, color, groundY, floorH, 4, seed + 0.6, cellW, occupancy, 0);
+      if (topR.x1 - topR.x0 >= 6 && topR.z1 - topR.z0 >= 6) {
+        this.addPilasters(topR, midTop + 0.45, topTop, trim, 2.8);
+      }
+      this.plain(expand(topR, 0.24), topTop - 0.08, topTop + 0.45, trim);
+
+      // Stepped ziggurat crown + warm gold Art Deco lantern & pyramid spire
+      const tw = topR.x1 - topR.x0;
+      const td = topR.z1 - topR.z0;
+      const pyr1H = clamp(Math.min(tw, td) * 0.42, 3.2, 6.2);
+      const stepR = expand(topR, -Math.min(tw, td) * 0.16);
+      this.pyramid(topR, topTop + 0.4, topTop + 0.4 + pyr1H, color);
+
+      const lanternY0 = topTop + 0.4 + pyr1H * 0.55;
+      const lanternH = 2.6;
+      const lanternR: Rect = {
+        x0: cx - Math.max(1.2, tw * 0.16),
+        x1: cx + Math.max(1.2, tw * 0.16),
+        z0: cz - Math.max(1.2, td * 0.16),
+        z1: cz + Math.max(1.2, td * 0.16),
+      };
+      this.plain(lanternR, lanternY0, lanternY0 + lanternH, trim);
+      this.addCrownLightRing(lanternR, lanternY0 + lanternH * 0.5, new Color(useTurquoise ? '#ffd45e' : '#ffe3a6'), 0.42);
+      const finialH = clamp(Math.min(tw, td) * 0.36, 2.4, 5.2);
+      this.pyramid(lanternR, lanternY0 + lanternH, lanternY0 + lanternH + finialH, trim);
+      this.pyramid(stepR, topTop + 0.4, topTop + 0.6, color);
+      if (floors >= 18) this.beacons.push({ x: cx, y: lanternY0 + lanternH + finialH + 0.25, z: cz });
+
+      roofY = lanternY0 + lanternH + finialH;
+      facadeRect = p;
+      facadeFloors = podFloors;
+      facadeFloorH = floorH;
+    } else if (archetype === 'bunkerhill') {
+      // ---- BUNKER HILL FINANCIAL HIGH-RISE: Twin towers OR Exoskeleton/Slanted/Notched corporate tower + helipad ----
+      const palKey = rng.weighted(['bronzeGlass', 'blueGlass', 'graniteModern', 'darkMirror'], [0.28, 0.26, 0.28, 0.18]);
+      const { pal, color, trim } = pickColors(palKey);
+      const style = pal.style;
+      const floorH = style === 2 ? rng.range(3.7, 4.15) : rng.range(3.35, 3.7);
+      const cellW = style === 2 ? rng.range(1.6, 2.1) : rng.range(2.4, 3.1);
+
+      const doTwin = maxSide >= 15.5 && minSide >= 8.5 && rng.chance(0.45);
+      if (doTwin) {
+        // Shared podium + 2 offset towers separated by an urban plaza canyon
+        const podFloors = rng.int(2, 4);
+        const podTop = groundY + podFloors * floorH;
+        this.box(p, baseBottom, podTop, trim, groundY, floorH, style === 2 ? 2 : 3, seed, cellW, occupancy, store);
+        this.plain(expand(p, 0.24), podTop - 0.05, podTop + 0.38, trim);
+        if (store) this.addAwnings(p, groundY, floorH, sides, rng);
+
+        const splitX = w >= d;
+        const span = splitX ? w : d;
+        const gap = rng.range(2.6, 4.0);
+        const halfInset = 0.7;
+        const halfA = span * 0.5 - gap * 0.5;
+
+        const rA: Rect = splitX
+          ? { x0: p.x0 + halfInset, x1: p.x0 + halfA, z0: p.z0 + halfInset, z1: p.z1 - halfInset }
+          : { x0: p.x0 + halfInset, x1: p.x1 - halfInset, z0: p.z0 + halfInset, z1: p.z0 + halfA };
+        const rB: Rect = splitX
+          ? { x0: p.x1 - halfA, x1: p.x1 - halfInset, z0: p.z0 + halfInset, z1: p.z1 - halfInset }
+          : { x0: p.x0 + halfInset, x1: p.x1 - halfInset, z0: p.z1 - halfA, z1: p.z1 - halfInset };
+
+        const remFloorsA = Math.max(6, floors - podFloors);
+        const remFloorsB = Math.max(5, Math.round(remFloorsA * rng.range(0.76, 0.92)));
+        const topA = podTop + remFloorsA * floorH;
+        const topB = podTop + remFloorsB * floorH;
+        const accentCol = new Color(rng.pick(['#ffe6b0', '#70e2ff', '#ffffff']));
+
+        this.box(rA, podTop + 0.3, topA, color, groundY, floorH, style, seed + 0.2, cellW, occupancy, 0);
+        this.box(rB, podTop + 0.3, topB, color, groundY, floorH, style, seed + 0.6, cellW, occupancy, 0);
+        this.addParapet(rA, topA, 0.75, trim);
+        this.addParapet(rB, topB, 0.75, trim);
+        this.addCrownLightRing(rA, topA - 0.35, accentCol, 0.34);
+        this.addCrownLightRing(rB, topB - 0.35, accentCol, 0.34);
+
+        const infoA = this.addStandardRoofProps(rA, topA, floors, style, rng, true);
+        this.addStandardRoofProps(rB, topB, Math.round(floors * 0.8), style, rng, false);
+        roofRect = rA;
+        roofY = Math.max(topA, infoA.mechTop);
+        allowRoofBillboard = false;
+        facadeRect = p;
+        facadeFloors = podFloors;
+        facadeFloorH = floorH;
+      } else {
+        // Exoskeleton pinstripe, chamfered/setback, or slanted-crown downtown tower
+        const useSlant = floors >= 13 && rng.chance(0.42);
+        const useRibs = !useSlant && rng.chance(0.55);
+        const tiers = floors >= 22 ? rng.int(2, 3) : rng.int(1, 2);
+        const tierFloors: number[] = [];
+        splitFloors(floors, tiers, rng, tierFloors);
+
+        let rect: Rect = { ...p };
+        let bottom = baseBottom;
+        let floorTop = 0;
+        let top = groundY;
+        for (let k = 0; k < tierFloors.length; k++) {
+          floorTop += tierFloors[k];
+          const last = k === tierFloors.length - 1;
+          top = groundY + floorTop * floorH + (last ? 0.6 : 0.25);
+          this.box(rect, bottom, top, color, groundY, floorH, style, seed + k * 0.37, cellW, occupancy, k === 0 ? store : 0);
+          if (useRibs && (k === 0 || k === 1)) {
+            this.addPilasters(rect, Math.max(groundY + floorH, bottom), top, trim, 3.1);
+          }
+          if (!last) {
+            this.plain(expand(rect, 0.28), top - 0.05, top + 0.38, trim);
+            const sb = rng.range(1.2, 3.0);
+            const next: Rect = {
+              x0: rect.x0 + sb * rng.range(0.4, 1.1),
+              x1: rect.x1 - sb * rng.range(0.4, 1.1),
+              z0: rect.z0 + sb * rng.range(0.4, 1.1),
+              z1: rect.z1 - sb * rng.range(0.4, 1.1),
+            };
+            if (next.x1 - next.x0 < 5.5 || next.z1 - next.z0 < 5.5) {
+              top += 0.38;
+              break;
+            }
+            rect = next;
+            bottom = top + 0.3;
+          }
         }
-        rect = next;
-        bottom = top + 0.3;
-      }
-    }
 
-    // ---- roof details
-    const roofY = top;
-    const rw = rect.x1 - rect.x0;
-    const rd = rect.z1 - rect.z0;
-    if (style !== 2 && rng.chance(0.75)) {
-      const th = 0.32;
-      const ph = rng.range(0.7, 1.1);
-      this.plain({ x0: rect.x0, z0: rect.z0, x1: rect.x1, z1: rect.z0 + th }, roofY, roofY + ph, trim);
-      this.plain({ x0: rect.x0, z0: rect.z1 - th, x1: rect.x1, z1: rect.z1 }, roofY, roofY + ph, trim);
-      this.plain({ x0: rect.x0, z0: rect.z0 + th, x1: rect.x0 + th, z1: rect.z1 - th }, roofY, roofY + ph, trim);
-      this.plain({ x0: rect.x1 - th, z0: rect.z0 + th, x1: rect.x1, z1: rect.z1 - th }, roofY, roofY + ph, trim);
+        if (useSlant) {
+          const dirs: CardDir[] = ['n', 's', 'e', 'w'];
+          const dir = rng.pick(dirs);
+          const crownH = rng.range(4.5, 9.0);
+          this.wedgeFit(rect, top, top + crownH, dir, style === 2 ? color : trim, style === 2);
+          if (floors >= 18) {
+            const bx = dir === 'w' ? rect.x0 + 0.8 : dir === 'e' ? rect.x1 - 0.8 : (rect.x0 + rect.x1) * 0.5;
+            const bz = dir === 'n' ? rect.z0 + 0.8 : dir === 's' ? rect.z1 - 0.8 : (rect.z0 + rect.z1) * 0.5;
+            this.beacons.push({ x: bx, y: top + crownH + 0.3, z: bz });
+          }
+          roofY = top + crownH;
+        } else {
+          this.addParapet(rect, top, 0.8, trim);
+          if (floors >= 14) {
+            this.addCrownLightRing(rect, top - 0.45, new Color(rng.pick(['#ffe7a8', '#8ce8ff', '#ffd0e8'])), 0.36);
+          }
+          const info = this.addStandardRoofProps(rect, top, floors, style, rng, true);
+          roofY = top;
+          allowRoofBillboard = floors <= 13 && !info.hasTankOrHelipad;
+        }
+
+        roofRect = rect;
+        facadeRect = p;
+        facadeFloors = tierFloors[0];
+        facadeFloorH = floorH;
+      }
+    } else if (archetype === 'southpark') {
+      // ---- SOUTH PARK CONTEMPORARY RESIDENTIAL: Dark retail podium + L-shaped or rectangular tower + projecting balconies ----
+      const { color, trim } = pickColors(rng.chance(0.72) ? 'whiteModern' : 'sunsetStucco');
+      const style = rng.chance(0.65) ? 2 : 3;
+      const floorH = rng.range(3.3, 3.65);
+      const cellW = style === 2 ? rng.range(1.7, 2.2) : rng.range(2.4, 3.0);
+
+      const podFloors = floors >= 10 ? rng.int(2, 3) : 1;
+      const podTop = groundY + podFloors * floorH;
+      this.box(p, baseBottom, podTop, new Color('#2d333b'), groundY, floorH, 2, seed, 2.0, occupancy, store);
+      this.plain(expand(p, 0.25), podTop - 0.05, podTop + 0.35, trim);
+      if (store) this.addAwnings(p, groundY, floorH, sides, rng);
+
+      const remFloors = Math.max(4, floors - podFloors);
+      const useLShape = minSide >= 11.5 && remFloors >= 5 && rng.chance(0.55);
+      if (useLShape) {
+        const wingFracW = rng.range(0.46, 0.58);
+        const wingFracD = rng.range(0.46, 0.58);
+        const flipX = rng.chance(0.5);
+        const flipZ = rng.chance(0.5);
+        const inset = 0.5;
+        const inner: Rect = { x0: p.x0 + inset, x1: p.x1 - inset, z0: p.z0 + inset, z1: p.z1 - inset };
+        const iw = inner.x1 - inner.x0;
+        const id = inner.z1 - inner.z0;
+        const mainTop = podTop + remFloors * floorH;
+        const wingTop = podTop + Math.max(3, remFloors - rng.int(0, 2)) * floorH;
+
+        const armA: Rect = flipX
+          ? { x0: inner.x0, x1: inner.x0 + iw * wingFracW, z0: inner.z0, z1: inner.z1 }
+          : { x0: inner.x1 - iw * wingFracW, x1: inner.x1, z0: inner.z0, z1: inner.z1 };
+        const armB: Rect = flipZ
+          ? { x0: inner.x0, x1: inner.x1, z0: inner.z0, z1: inner.z0 + id * wingFracD }
+          : { x0: inner.x0, x1: inner.x1, z0: inner.z1 - id * wingFracD, z1: inner.z1 };
+
+        this.box(armA, podTop + 0.3, mainTop, color, groundY, floorH, style, seed + 0.2, cellW, occupancy, 0);
+        this.box(armB, podTop + 0.3, wingTop, color, groundY, floorH, style, seed + 0.5, cellW, occupancy, 0);
+        this.addParapet(armA, mainTop, 0.65, trim);
+        this.addParapet(armB, wingTop, 0.65, trim);
+
+        // Balconies on street-facing main bar
+        const balcCol = new Color('#e9ecee');
+        this.addBalconies(armA, groundY, floorH, podFloors + 1, floors - 1, sides, balcCol);
+        this.addStandardRoofProps(armA, mainTop, floors, style, rng, false);
+
+        roofRect = armA;
+        roofY = mainTop;
+      } else {
+        const sb = minSide >= 10 ? 0.9 : 0.45;
+        const shaft: Rect = { x0: p.x0 + sb, x1: p.x1 - sb, z0: p.z0 + sb, z1: p.z1 - sb };
+        const towTop = podTop + remFloors * floorH;
+        this.box(shaft, podTop + 0.3, towTop, color, groundY, floorH, style, seed + 0.25, cellW, occupancy, 0);
+        this.addBalconies(shaft, groundY, floorH, podFloors + 1, floors - 1, sides, new Color('#eceef0'));
+        this.addParapet(shaft, towTop, 0.65, trim);
+        const info = this.addStandardRoofProps(shaft, towTop, floors, style, rng, true);
+        roofRect = shaft;
+        roofY = towTop;
+        allowRoofBillboard = floors <= 12 && !info.hasTankOrHelipad;
+      }
+      facadeRect = p;
+      facadeFloors = podFloors;
+      facadeFloorH = floorH;
+    } else if (archetype === 'broadway') {
+      // ---- BROADWAY HISTORIC CORE: Art Deco / Beaux-Arts terracotta, limestone & turquoise + cornice + pilasters + awnings ----
+      const palKey = rng.weighted(['sunsetStucco', 'civicIvory', 'decoTurquoise', 'brickLoft'], [0.42, 0.28, 0.14, 0.16]);
+      const { pal, color, trim } = pickColors(palKey);
+      const style = rng.chance(0.55) ? 4 : pal.style;
+      const floorH = rng.range(3.25, 3.6);
+      const cellW = rng.range(2.3, 3.0);
+
+      const top = groundY + floors * floorH + 0.6;
+      this.box(p, baseBottom, top, color, groundY, floorH, style, seed, cellW, occupancy, store);
+
+      // Street-level belt course + decorative upper cornice + optional corner/vertical pilasters
+      if (floors >= 4) {
+        const beltY = groundY + floorH * 1.12;
+        this.plain(expand(p, 0.24), beltY - 0.12, beltY + 0.22, trim);
+      }
+      this.plain(expand(p, 0.34), top - 0.14, top + 0.44, trim);
+      this.addParapet(p, top + 0.44, rng.range(0.6, 1.0), trim);
+      if (style === 4 && floors >= 5 && minSide >= 7) {
+        this.addPilasters(p, groundY + floorH * 1.25, top, trim, 3.6);
+      }
+      if (store) this.addAwnings(p, groundY, floorH, sides, rng);
+
+      const info = this.addStandardRoofProps(p, top + 0.44, floors, style, rng, false);
+      roofRect = p;
+      roofY = top + 0.44;
+      allowRoofBillboard = !info.hasTankOrHelipad;
+      facadeRect = p;
+      facadeFloors = floors;
+      facadeFloorH = floorH;
     } else {
-      this.plain(expand(rect, 0.22), roofY - 0.1, roofY + 0.45, trim);
-    }
-    const mech = new Color('#5d6064').offsetHSL(0, 0, rng.range(-0.05, 0.05));
-    if (floors > 8 && rw > 7 && rd > 7) {
-      const ix = rw * rng.range(0.18, 0.32);
-      const iz = rd * rng.range(0.18, 0.32);
-      const ph = rng.range(2.4, 4.6);
-      const pr = { x0: rect.x0 + ix, x1: rect.x1 - ix, z0: rect.z0 + iz, z1: rect.z1 - iz };
-      this.plain(pr, roofY, roofY + ph, style === 2 ? new Color('#22292f') : mech);
-      if (floors >= 28 && rng.chance(0.6)) {
-        const ah = rng.range(7, 20);
-        const cx = (pr.x0 + pr.x1) / 2;
-        const cz = (pr.z0 + pr.z1) / 2;
-        this.plain({ x0: cx - 0.18, x1: cx + 0.18, z0: cz - 0.18, z1: cz + 0.18 }, roofY + ph, roofY + ph + ah, new Color('#3a3d42'));
-        this.beacons.push({ x: cx, y: roofY + ph + ah + 0.2, z: cz });
-      } else if (floors >= 20) {
-        this.beacons.push({ x: (pr.x0 + pr.x1) / 2, y: roofY + ph + 0.4, z: (pr.z0 + pr.z1) / 2 });
+      // ---- ARTS DISTRICT / FASHION DISTRICT LOFTS & SOCAL PAVILIONS ----
+      const useSawtooth = maxSide >= 9.5 && floors <= 5 && rng.chance(0.56);
+      const useHipped = !useSawtooth && floors <= 3 && rng.chance(0.45);
+      const palKey = useHipped ? rng.pick(['sunsetStucco', 'civicIvory']) : rng.weighted(['brickLoft', 'graniteModern', 'sunsetStucco'], [0.58, 0.22, 0.2]);
+      const { color, trim } = pickColors(palKey);
+      const style = useHipped ? 1 : 5;
+      const floorH = rng.range(3.35, 3.85);
+      const cellW = style === 5 ? rng.range(2.7, 3.5) : rng.range(2.5, 3.1);
+      const top = groundY + floors * floorH + 0.35;
+
+      this.box(p, baseBottom, top, color, groundY, floorH, style, seed, cellW, occupancy, store);
+      if (store) this.addAwnings(p, groundY, floorH, sides, rng);
+
+      if (useSawtooth) {
+        // 2-4 industrial sawtooth skylight roof bays
+        const alongX = w >= d;
+        const nBays = clamp(Math.floor((alongX ? w : d) / 4.2), 2, 4);
+        const dir: CardDir = alongX ? 'e' : 's';
+        const bayH = rng.range(1.8, 2.8);
+        const roofCol = trim.clone().lerp(new Color('#3a3e44'), 0.45);
+        for (let b = 0; b < nBays; b++) {
+          const t0 = b / nBays;
+          const t1 = (b + 1) / nBays;
+          const bayR: Rect = alongX
+            ? { x0: p.x0 + w * t0, x1: p.x0 + w * t1, z0: p.z0, z1: p.z1 }
+            : { x0: p.x0, x1: p.x1, z0: p.z0 + d * t0, z1: p.z0 + d * t1 };
+          this.wedgeFit(bayR, top, top + bayH, dir, roofCol, false);
+        }
+        roofY = top + bayH;
+      } else if (useHipped) {
+        // Spanish-Revival / bungalow low terracotta hipped pyramid roof
+        const tileColor = new Color(rng.pick(['#9d4b37', '#b2593e', '#823f31']));
+        const roofH = clamp(minSide * 0.22, 1.5, 2.7);
+        this.plain(expand(p, 0.3), top - 0.1, top + 0.24, trim);
+        this.pyramid(expand(p, 0.26), top + 0.24, top + 0.24 + roofH, tileColor);
+        roofY = top + 0.24 + roofH;
+      } else {
+        this.addParapet(p, top, rng.range(0.55, 0.9), trim);
+        const info = this.addStandardRoofProps(p, top, floors, style, rng, false);
+        roofY = top;
+        allowRoofBillboard = floors >= 2 && !info.hasTankOrHelipad;
       }
-    }
-    const nBoxes = rng.int(0, Math.min(5, Math.floor((rw * rd) / 40)));
-    for (let b = 0; b < nBoxes; b++) {
-      const bw = rng.range(1.2, 3.6);
-      const bd = rng.range(1.2, 3.6);
-      if (rw < bw + 2.4 || rd < bd + 2.4) continue;
-      const bx = rng.range(rect.x0 + 1.2, rect.x1 - 1.2 - bw);
-      const bz = rng.range(rect.z0 + 1.2, rect.z1 - 1.2 - bd);
-      this.plain({ x0: bx, x1: bx + bw, z0: bz, z1: bz + bd }, roofY, roofY + rng.range(0.7, 2.1), mech);
-    }
-    if (floors >= 4 && floors <= 22 && style !== 2 && rng.chance(0.38) && rw > 6 && rd > 6) {
-      const r = rng.range(1.15, 1.75);
-      const tx = rng.range(rect.x0 + r + 0.8, rect.x1 - r - 0.8);
-      const tz = rng.range(rect.z0 + r + 0.8, rect.z1 - r - 0.8);
-      this.tanks.push({ x: tx, y: roofY, z: tz, r, h: rng.range(3.8, 4.9) });
+
+      roofRect = p;
+      facadeRect = p;
+      facadeFloors = floors;
+      facadeFloorH = floorH;
     }
 
-    // ---- neon signage on street-facing facades
-    if (store && rng.chance(0.18 + density * 0.32)) {
+    // ---- ground-level neon signage on street-facing storefronts
+    if (store && rng.chance(0.20 + density * 0.32)) {
       const opts: (keyof Sides)[] = (['n', 's', 'e', 'w'] as (keyof Sides)[]).filter((s) => sides[s]);
       const side = rng.pick(opts);
       const col = new Color(rng.pick(NEON));
-      const vertical = rng.chance(0.55) && floors >= 3;
+      const vertical = rng.chance(0.52) && floors >= 3;
       const along = side === 'n' || side === 's' ? 'x' : 'z';
       const len = along === 'x' ? w : d;
-      const outward = side === 'n' ? -1 : side === 's' ? 1 : side === 'w' ? -1 : 1;
+      const outward = side === 'n' || side === 'w' ? -1 : 1;
       const facade = side === 'n' ? p.z0 : side === 's' ? p.z1 : side === 'w' ? p.x0 : p.x1;
       const startAlong = along === 'x' ? p.x0 : p.z0;
       if (vertical) {
-        const sh = rng.range(2.8, 6);
-        const sd = rng.range(0.9, 1.4);
+        const sh = rng.range(2.8, 5.8);
+        const sd = rng.range(0.9, 1.35);
         const pos = startAlong + rng.range(1.2, Math.max(1.3, len - 1.2));
-        const sy = groundY + floorH * 1.15 + sh / 2;
+        const sy = groundY + facadeFloorH * 1.15 + sh / 2;
         const off = facade + outward * (sd / 2 + 0.05);
         if (along === 'x') this.pushSign(pos, sy, off, 0.22, sh, sd, col, pos, facade + outward * 3);
         else this.pushSign(off, sy, pos, sd, sh, 0.22, col, facade + outward * 3, pos);
       } else {
-        const sl = Math.min(len * 0.7, rng.range(3, 10));
+        const sl = Math.min(len * 0.68, rng.range(3, 9.5));
         const pos = startAlong + len / 2 + rng.range(-1, 1) * (len - sl) * 0.4;
-        const sy = groundY + floorH * 0.93;
-        const off = facade + outward * 0.12;
-        if (along === 'x') this.pushSign(pos, sy, off, sl, 0.65, 0.14, col, pos, facade + outward * 3);
-        else this.pushSign(off, sy, pos, 0.14, 0.65, sl, col, facade + outward * 3, pos);
+        const sy = groundY + facadeFloorH * 0.96;
+        const off = facade + outward * 0.14;
+        if (along === 'x') this.pushSign(pos, sy, off, sl, 0.62, 0.14, col, pos, facade + outward * 3);
+        else this.pushSign(off, sy, pos, 0.14, 0.62, sl, col, facade + outward * 3, pos);
       }
     }
-    // ---- glowing street-facing billboards (rooftop + lower/upper facades)
+
+    // ---- glowing street-facing billboards (rooftop + lower/upper rectangular facades)
     if (hasStreet) {
       const streetSides: (keyof Sides)[] = (['n', 's', 'e', 'w'] as (keyof Sides)[]).filter((s) => sides[s]);
       const sideYaw = (s: keyof Sides): number =>
         s === 's' ? 0 : s === 'e' ? Math.PI / 2 : s === 'n' ? Math.PI : -Math.PI / 2;
 
-      if (floors >= 2 && floors <= 14 && rng.chance(0.38)) {
+      const rrw = roofRect.x1 - roofRect.x0;
+      const rrd = roofRect.z1 - roofRect.z0;
+      if (allowRoofBillboard && rng.chance(0.42)) {
         const side = rng.pick(streetSides);
         const along = side === 'n' || side === 's' ? 'x' : 'z';
-        const edgeLen = along === 'x' ? rw : rd;
+        const edgeLen = along === 'x' ? rrw : rrd;
         if (edgeLen >= 6.5) {
           const bw = Math.min(edgeLen * 0.72, rng.range(5.4, 9.6));
           const bh = bw * 0.48;
-          const pos = (along === 'x' ? (rect.x0 + rect.x1) : (rect.z0 + rect.z1)) * 0.5;
+          const pos = (along === 'x' ? roofRect.x0 + roofRect.x1 : roofRect.z0 + roofRect.z1) * 0.5;
           const inset = 0.65;
-          const bx = along === 'x' ? pos : side === 'w' ? rect.x0 + inset : rect.x1 - inset;
-          const bz = along === 'z' ? pos : side === 'n' ? rect.z0 + inset : rect.z1 - inset;
+          const bx = along === 'x' ? pos : side === 'w' ? roofRect.x0 + inset : roofRect.x1 - inset;
+          const bz = along === 'z' ? pos : side === 'n' ? roofRect.z0 + inset : roofRect.z1 - inset;
           this.billboards.push({
             x: bx,
             y: roofY + 1.45 + bh * 0.5,
@@ -333,26 +1061,28 @@ class BuildingWriter {
         }
       }
 
-      const tier0Top = groundY + tierFloors[0] * floorH;
+      const fW = facadeRect.x1 - facadeRect.x0;
+      const fD = facadeRect.z1 - facadeRect.z0;
+      const tier0Top = groundY + facadeFloors * facadeFloorH;
       let lowerFacadeSide: keyof Sides | null = null;
       let lowerFacadeTopY = 0;
 
-      if (floors >= 4 && tierFloors[0] >= 3 && rng.chance(0.36)) {
+      if (facadeFloors >= 3 && archetype !== 'southpark' && rng.chance(0.36)) {
         const side = rng.pick(streetSides);
         const along = side === 'n' || side === 's' ? 'x' : 'z';
-        const edgeLen = along === 'x' ? w : d;
+        const edgeLen = along === 'x' ? fW : fD;
         if (edgeLen >= 7.2) {
-          const bw = Math.min(edgeLen * 0.64, rng.range(5.2, 8.8));
+          const bw = Math.min(edgeLen * 0.62, rng.range(5.0, 8.6));
           const bh = bw * 0.48;
-          const pos = (along === 'x' ? (p.x0 + p.x1) : (p.z0 + p.z1)) * 0.5;
+          const pos = (along === 'x' ? facadeRect.x0 + facadeRect.x1 : facadeRect.z0 + facadeRect.z1) * 0.5;
           const maxY = tier0Top - bh * 0.5 - 0.6;
-          const minY = groundY + floorH * 1.65 + bh * 0.5;
+          const minY = groundY + facadeFloorH * 1.6 + bh * 0.5;
           if (maxY >= minY) {
-            const by = rng.range(minY, Math.min(maxY, groundY + floorH * 3.8));
+            const by = rng.range(minY, Math.min(maxY, groundY + facadeFloorH * 3.8));
             const outward = side === 'n' || side === 'w' ? -1 : 1;
-            const facade = side === 'n' ? p.z0 : side === 's' ? p.z1 : side === 'w' ? p.x0 : p.x1;
-            const bx = along === 'x' ? pos : facade + outward * 0.25;
-            const bz = along === 'z' ? pos : facade + outward * 0.25;
+            const facade = side === 'n' ? facadeRect.z0 : side === 's' ? facadeRect.z1 : side === 'w' ? facadeRect.x0 : facadeRect.x1;
+            const bx = along === 'x' ? pos : facade + outward * 0.34;
+            const bz = along === 'z' ? pos : facade + outward * 0.34;
             this.billboards.push({
               x: bx,
               y: by,
@@ -369,25 +1099,24 @@ class BuildingWriter {
         }
       }
 
-      // Extra upper-facade billboard on tall wide downtown towers
-      if (floors >= 9 && tierFloors[0] >= 6 && rng.chance(0.28)) {
+      if (facadeFloors >= 6 && archetype !== 'southpark' && rng.chance(0.28)) {
         const altSides = streetSides.filter((s) => s !== lowerFacadeSide);
         const side = rng.pick(altSides.length > 0 ? altSides : streetSides);
         const along = side === 'n' || side === 's' ? 'x' : 'z';
-        const edgeLen = along === 'x' ? w : d;
+        const edgeLen = along === 'x' ? fW : fD;
         if (edgeLen >= 7.5) {
-          const bw = Math.min(edgeLen * 0.64, rng.range(5.6, 9.4));
+          const bw = Math.min(edgeLen * 0.62, rng.range(5.4, 9.0));
           const bh = bw * 0.48;
-          const pos = (along === 'x' ? (p.x0 + p.x1) : (p.z0 + p.z1)) * 0.5;
+          const pos = (along === 'x' ? facadeRect.x0 + facadeRect.x1 : facadeRect.z0 + facadeRect.z1) * 0.5;
           const maxY = tier0Top - bh * 0.5 - 0.5;
-          const baseMinY = groundY + floorH * 4.2 + bh * 0.5;
+          const baseMinY = groundY + facadeFloorH * 4.2 + bh * 0.5;
           const minY = side === lowerFacadeSide ? Math.max(baseMinY, lowerFacadeTopY + bh * 0.5 + 1.2) : baseMinY;
           if (maxY >= minY) {
             const by = rng.range(minY, maxY);
             const outward = side === 'n' || side === 'w' ? -1 : 1;
-            const facade = side === 'n' ? p.z0 : side === 's' ? p.z1 : side === 'w' ? p.x0 : p.x1;
-            const bx = along === 'x' ? pos : facade + outward * 0.25;
-            const bz = along === 'z' ? pos : facade + outward * 0.25;
+            const facade = side === 'n' ? facadeRect.z0 : side === 's' ? facadeRect.z1 : side === 'w' ? facadeRect.x0 : facadeRect.x1;
+            const bx = along === 'x' ? pos : facade + outward * 0.34;
+            const bz = along === 'z' ? pos : facade + outward * 0.34;
             this.billboards.push({
               x: bx,
               y: by,
@@ -405,8 +1134,19 @@ class BuildingWriter {
     return p;
   }
 
-  private pushSign(x: number, y: number, z: number, sx: number, sy: number, sz: number, color: Color, gx: number, gz: number): void {
-    this.signs.push({ x, y, z, sx, sy, sz, color, gx, gz });
+  private pushSign(
+    x: number,
+    y: number,
+    z: number,
+    sx: number,
+    sy: number,
+    sz: number,
+    color: Color,
+    gx: number,
+    gz: number,
+    noSpill = false,
+  ): void {
+    this.signs.push({ x, y, z, sx, sy, sz, color, gx, gz, noSpill });
   }
 }
 
@@ -432,7 +1172,7 @@ function expand(r: Rect, e: number): Rect {
   return { x0: r.x0 - e, z0: r.z0 - e, x1: r.x1 + e, z1: r.z1 + e };
 }
 
-/** Lay out parcels and generate buildings for every block. */
+/** Lay out parcels and generate DTLA-inspired buildings for every block. */
 export function generateBuildings(layout: CityLayout, terrain: TerrainField, rng: RNG, heightScale: number): BuildingData {
   const writer = new BuildingWriter(terrain, heightScale);
   const footprints: Rect[][] = layout.blocks.map(() => []);
@@ -442,13 +1182,13 @@ export function generateBuildings(layout: CityLayout, terrain: TerrainField, rng
     if (block.kind === 'park') continue;
     const lot: Rect = { x0: block.x0 + sw + 0.4, z0: block.z0 + sw + 0.4, x1: block.x1 - sw - 0.4, z1: block.z1 - sw - 0.4 };
     if (block.kind === 'plaza') {
-      // One signature tower set back on a public plaza.
+      // Signature DTLA tower set back on a public plaza.
       const lw = lot.x1 - lot.x0;
       const ld = lot.z1 - lot.z0;
-      const tw = lw * rng.range(0.38, 0.55);
-      const td = ld * rng.range(0.38, 0.55);
-      const cx = lot.x0 + lw / 2 + rng.range(-0.1, 0.1) * lw;
-      const cz = lot.z0 + ld / 2 + rng.range(-0.1, 0.1) * ld;
+      const tw = lw * rng.range(0.42, 0.58);
+      const td = ld * rng.range(0.42, 0.58);
+      const cx = lot.x0 + lw / 2 + rng.range(-0.08, 0.08) * lw;
+      const cz = lot.z0 + ld / 2 + rng.range(-0.08, 0.08) * ld;
       const p = { x0: cx - tw / 2, x1: cx + tw / 2, z0: cz - td / 2, z1: cz + td / 2 };
       footprints[block.index].push(writer.building(p, { n: false, s: false, e: false, w: false }, Math.min(1, block.density + 0.25), rng));
       continue;
@@ -480,6 +1220,10 @@ export function generateBuildings(layout: CityLayout, terrain: TerrainField, rng
 
   return {
     boxes: writer.boxes,
+    cylinders: writer.cylinders,
+    pyramids: writer.pyramids,
+    wedges: writer.wedges,
+    helipads: writer.helipads,
     tanks: writer.tanks,
     beacons: writer.beacons,
     signs: writer.signs,

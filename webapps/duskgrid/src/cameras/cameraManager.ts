@@ -61,6 +61,7 @@ export class CameraManager {
     if (this.mode === next) return;
     if (this.mode === 'dashcam') {
       this.traffic.selected = -1;
+      this.traffic.hiddenVehicle = -1;
     }
     _euler.setFromQuaternion(this.camera.quaternion, 'YXZ');
     const prevPos = this.camera.position.clone();
@@ -96,6 +97,7 @@ export class CameraManager {
     this.cinematic.onCityChanged(city);
     this.drone.onCityChanged(city);
     if (resetHero) {
+      this.traffic.hiddenVehicle = -1;
       this.mode = 'cinematic';
       this.cinematic.activate(city, this.camera);
       this.events.onModeChange?.('cinematic');

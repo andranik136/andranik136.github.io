@@ -40,9 +40,12 @@ export class SignalSystem {
   static readonly CYCLE = 26;
   private readonly offsets: Float32Array;
   private visualTimer = 0;
-  private readonly green = new Color(0.1, 1.0, 0.35);
-  private readonly yellow = new Color(1.0, 0.6, 0.05);
-  private readonly red = new Color(1.0, 0.06, 0.04);
+  private readonly redOn = new Color(1.0, 0.07, 0.04);
+  private readonly yellowOn = new Color(1.0, 0.78, 0.04);
+  private readonly greenOn = new Color(0.06, 1.0, 0.42);
+  private readonly redOff = new Color(0.07, 0.015, 0.012);
+  private readonly yellowOff = new Color(0.07, 0.052, 0.008);
+  private readonly greenOff = new Color(0.012, 0.055, 0.025);
 
   constructor(private readonly graph: RoadGraph, rng: RNG) {
     this.offsets = new Float32Array(graph.nodes.length);
@@ -52,19 +55,24 @@ export class SignalSystem {
   state(node: number, axis: 'x' | 'z', time: number): SignalColor {
     if (this.graph.nodes[node].neighbors.length < 3) return 'green';
     const ph = (time + this.offsets[node]) % SignalSystem.CYCLE;
-    if (axis === 'z') return ph < 10.5 ? 'green' : ph < 13 ? 'yellow' : 'red';
-    return ph >= 13 && ph < 23.5 ? 'green' : ph >= 23.5 ? 'yellow' : 'red';
+    // 9.2s green, 3.2s yellow, 0.6s all-red clearance per direction
+    if (axis === 'z') return ph < 9.2 ? 'green' : ph < 12.4 ? 'yellow' : 'red';
+    return ph >= 13.0 && ph < 22.2 ? 'green' : ph >= 22.2 && ph < 25.4 ? 'yellow' : 'red';
   }
 
   updateVisuals(props: SignalProps, time: number, dt: number): void {
     this.visualTimer -= dt;
     if (this.visualTimer > 0) return;
-    this.visualTimer = 0.2;
-    const { heads, entries } = props;
+    this.visualTimer = 0.1;
+    const { redHeads, yellowHeads, greenHeads, entries } = props;
     for (let k = 0; k < entries.length; k++) {
       const s = this.state(entries[k].node, entries[k].axis, time);
-      heads.setColorAt(k, s === 'green' ? this.green : s === 'yellow' ? this.yellow : this.red);
+      redHeads.setColorAt(k, s === 'red' ? this.redOn : this.redOff);
+      yellowHeads.setColorAt(k, s === 'yellow' ? this.yellowOn : this.yellowOff);
+      greenHeads.setColorAt(k, s === 'green' ? this.greenOn : this.greenOff);
     }
-    if (heads.instanceColor) heads.instanceColor.needsUpdate = true;
+    if (redHeads.instanceColor) redHeads.instanceColor.needsUpdate = true;
+    if (yellowHeads.instanceColor) yellowHeads.instanceColor.needsUpdate = true;
+    if (greenHeads.instanceColor) greenHeads.instanceColor.needsUpdate = true;
   }
 }

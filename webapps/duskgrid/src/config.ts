@@ -25,11 +25,14 @@ export interface SimSettings {
   pedestrianDensity: number; // 0..1
   simSpeed: number; // 0..3
   paused: boolean;
+  audioEnabled: boolean;
+  audioVolume: number; // 0..1
 }
 
 export interface RenderSettings {
   bloom: boolean;
   shadows: boolean;
+  crt: boolean;
   pixelRatio: number;
 }
 
@@ -47,6 +50,7 @@ export const STANDARD_BENCHMARK = {
   render: {
     bloom: true,
     shadows: true,
+    crt: false,
     pixelRatio: Math.min(window.devicePixelRatio || 1, 1.5),
   } as RenderSettings,
 };
@@ -67,11 +71,14 @@ export const DEFAULT_SIM: SimSettings = {
   pedestrianDensity: 0.55,
   simSpeed: 1,
   paused: false,
+  audioEnabled: true,
+  audioVolume: 0.72,
 };
 
 export const DEFAULT_RENDER: RenderSettings = {
   bloom: true,
   shadows: true,
+  crt: false,
   pixelRatio: Math.min(window.devicePixelRatio || 1, 1.5),
 };
 

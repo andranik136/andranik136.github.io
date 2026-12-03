@@ -744,6 +744,77 @@ input[type='color'] {
   transform: translateX(-50%) translateY(0);
 }
 
+/* Frameless PS2 Vice City Dashcam CRT viewfinder overlay */
+.dg-crt-overlay {
+  position: fixed;
+  inset: 16px 20px;
+  pointer-events: none;
+  z-index: 6;
+  font-family: var(--dg-mono);
+  color: #7ef5ff;
+  text-shadow:
+    0 0 10px rgba(255, 133, 212, 0.52),
+    0 1px 2px rgba(10, 4, 20, 0.9);
+}
+
+.dg-crt-overlay.hidden {
+  display: none;
+}
+
+.dg-crt-rec {
+  position: absolute;
+  top: 2px;
+  right: 4px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  font-size: 12px;
+  letter-spacing: 0.08em;
+}
+
+.dg-crt-rec-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: #ffb8e6;
+  font-weight: 700;
+}
+
+.dg-crt-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #ff449f;
+  box-shadow: 0 0 10px rgba(255, 68, 159, 0.95);
+  animation: dg-rec-blink 1.15s steps(2, start) infinite;
+}
+
+@keyframes dg-rec-blink {
+  50% {
+    opacity: 0.2;
+  }
+}
+
+.dg-crt-stamp {
+  font-size: 11px;
+  color: rgba(126, 245, 255, 0.92);
+}
+
+.dg-crt-tele {
+  position: absolute;
+  bottom: 4px;
+  left: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  color: #7ef5ff;
+  background: rgba(16, 8, 28, 0.44);
+  padding: 4px 10px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 133, 212, 0.32);
+}
+
 @media (max-width: 1080px) {
   .dg-menu-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));

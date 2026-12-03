@@ -17,14 +17,17 @@ import {
   STANDARD_BENCHMARK,
 } from './config';
 import { BenchmarkRunner } from './benchmark';
+import { AmbientAudio } from './audio/ambientAudio';
 import { randomSeedString } from './core/rng';
 import { CameraManager } from './cameras/cameraManager';
 import { City } from './generator/city';
+import { loadCityTextures } from './generator/textures';
 import { Atmosphere } from './lighting/atmosphere';
 import { PostFX } from './lighting/postfx';
 import { DEFAULT_MOOD, MoodSettings, PresetStore } from './lighting/presets';
 import { Bicyclists } from './simulation/bicyclists';
 import { Pedestrians } from './simulation/pedestrians';
+import { SkyLife } from './simulation/skyLife';
 import { Traffic } from './simulation/traffic';
 import { HUD } from './ui/hud';
 
@@ -37,6 +40,7 @@ export class DuskGridApp {
   private readonly presets = new PresetStore();
   private readonly raycaster = new Raycaster();
   private readonly benchmark = new BenchmarkRunner();
+  private readonly ambientAudio = new AmbientAudio();
 
   private citySettings: CitySettings = { ...DEFAULT_CITY };
   private simSettings: SimSettings = { ...DEFAULT_SIM };
@@ -46,6 +50,7 @@ export class DuskGridApp {
   private traffic: Traffic;
   private pedestrians: Pedestrians;
   private bicyclists: Bicyclists;
+  private skyLife: SkyLife;
   private readonly cameras: CameraManager;
   private readonly hud: HUD;
 
@@ -58,6 +63,8 @@ export class DuskGridApp {
   private currentFps = 60;
   private readonly recentFrameMs: number[] = [];
   private vehicleHudTimer = 0;
+  private dashcamCrtPref = true;
+  private otherCrtPref = false;
 
   constructor(private readonly canvas: HTMLCanvasElement, hudRoot: HTMLElement) {
     this.renderer = new WebGPURenderer({
@@ -79,12 +86,18 @@ export class DuskGridApp {
     this.traffic = new Traffic(this.city, this.simSettings.trafficDensity, this.citySettings.seed);
     this.pedestrians = new Pedestrians(this.city, this.simSettings.pedestrianDensity, this.citySettings.seed);
     this.bicyclists = new Bicyclists(this.city, this.simSettings.trafficDensity, this.citySettings.seed);
-    this.scene.add(this.city.group, this.traffic.group, this.pedestrians.group, this.bicyclists.group);
+    this.skyLife = new SkyLife(this.city, this.citySettings.seed);
+    this.scene.add(this.city.group, this.traffic.group, this.pedestrians.group, this.bicyclists.group, this.skyLife.group);
     this.atmosphere.setShadowExtent(this.computeShadowExtent());
 
     this.cameras = new CameraManager(canvas, this.city, this.traffic, {
       onModeChange: (mode) => {
+        const nextCrt = mode === 'dashcam' ? this.dashcamCrtPref : this.otherCrtPref;
+        this.renderSettings = { ...this.renderSettings, crt: nextCrt };
+        this.postfx?.setCRT(nextCrt);
+        this.hud.syncRender(this.renderSettings);
         this.hud.syncCameraMode(mode);
+        this.hud.syncCrtOverlay(nextCrt, mode);
         this.refreshVehicleHud();
       },
       onFlySpeedChange: (speed) => this.hud.syncFlySpeed(speed),
@@ -162,12 +175,17 @@ export class DuskGridApp {
   }
 
   async init(): Promise<void> {
-    await this.renderer.init();
+    await Promise.all([this.renderer.init(), loadCityTextures()]);
     this.atmosphere.markReady();
     this.atmosphere.update(0, this.atmoTime, this.cameras.camera);
     this.postfx = new PostFX(this.renderer, this.scene, this.cameras.camera);
     this.postfx.setSize(window.innerWidth, window.innerHeight, this.renderSettings.pixelRatio);
     this.postfx.setBloom(this.renderSettings.bloom, this.atmosphere.mood.bloom);
+    this.postfx.setCRT(this.renderSettings.crt);
+    this.hud.syncCrtOverlay(this.renderSettings.crt, this.cameras.mode);
+    this.ambientAudio.setEnabled(this.simSettings.audioEnabled);
+    this.ambientAudio.setVolume(this.simSettings.audioVolume);
+    void this.ambientAudio.ensureStarted();
 
     const backend = this.renderer.backend as { isWebGPUBackend?: boolean } | undefined;
     this.hud.syncBackend(backend?.isWebGPUBackend ? 'WebGPU' : 'WebGL');
@@ -198,6 +216,12 @@ export class DuskGridApp {
     const prevTraffic = this.simSettings.trafficDensity;
     const prevPeds = this.simSettings.pedestrianDensity;
     this.simSettings = { ...this.simSettings, ...partial };
+    if (partial.audioEnabled !== undefined) {
+      this.ambientAudio.setEnabled(this.simSettings.audioEnabled);
+    }
+    if (partial.audioVolume !== undefined) {
+      this.ambientAudio.setVolume(this.simSettings.audioVolume);
+    }
 
     if (partial.trafficDensity !== undefined && partial.trafficDensity !== prevTraffic) {
       this.scene.remove(this.traffic.group, this.bicyclists.group);
@@ -222,6 +246,12 @@ export class DuskGridApp {
 
   private applyRender(partial: Partial<RenderSettings>): void {
     this.renderSettings = { ...this.renderSettings, ...partial };
+    if (partial.crt !== undefined) {
+      if (this.cameras.mode === 'dashcam') this.dashcamCrtPref = partial.crt;
+      else this.otherCrtPref = partial.crt;
+      this.postfx?.setCRT(this.renderSettings.crt);
+      this.hud.syncCrtOverlay(this.renderSettings.crt, this.cameras.mode);
+    }
     this.postfx?.setBloom(this.renderSettings.bloom, this.atmosphere.mood.bloom);
     this.renderer.shadowMap.enabled = this.renderSettings.shadows;
     this.atmosphere.sun.castShadow = this.renderSettings.shadows;
@@ -252,7 +282,12 @@ export class DuskGridApp {
 
   private startBenchmark(): void {
     this.citySettings = { ...STANDARD_BENCHMARK.city };
-    this.simSettings = { ...DEFAULT_SIM, paused: false };
+    this.simSettings = {
+      ...DEFAULT_SIM,
+      paused: false,
+      audioEnabled: this.simSettings.audioEnabled,
+      audioVolume: this.simSettings.audioVolume,
+    };
     this.renderSettings = { ...STANDARD_BENCHMARK.render };
     this.atmosphere.setMood(DEFAULT_MOOD);
 
@@ -264,6 +299,9 @@ export class DuskGridApp {
     this.renderer.setSize(w, h, false);
     this.postfx?.setSize(w, h, this.renderSettings.pixelRatio);
     this.postfx?.setBloom(this.renderSettings.bloom, this.atmosphere.mood.bloom);
+    this.otherCrtPref = false;
+    this.postfx?.setCRT(this.renderSettings.crt);
+    this.hud.syncCrtOverlay(this.renderSettings.crt, this.cameras.mode);
 
     this.hud.syncCity(this.citySettings);
     this.hud.syncSim(this.simSettings);
@@ -296,17 +334,19 @@ export class DuskGridApp {
   }
 
   private rebuildCity(resetHero: boolean): void {
-    this.scene.remove(this.city.group, this.traffic.group, this.pedestrians.group, this.bicyclists.group);
+    this.scene.remove(this.city.group, this.traffic.group, this.pedestrians.group, this.bicyclists.group, this.skyLife.group);
     this.traffic.dispose();
     this.pedestrians.dispose();
     this.bicyclists.dispose();
+    this.skyLife.dispose();
     this.city.dispose();
 
     this.city = new City(this.citySettings);
     this.traffic = new Traffic(this.city, this.simSettings.trafficDensity, this.citySettings.seed);
     this.pedestrians = new Pedestrians(this.city, this.simSettings.pedestrianDensity, this.citySettings.seed);
     this.bicyclists = new Bicyclists(this.city, this.simSettings.trafficDensity, this.citySettings.seed);
-    this.scene.add(this.city.group, this.traffic.group, this.pedestrians.group, this.bicyclists.group);
+    this.skyLife = new SkyLife(this.city, this.citySettings.seed);
+    this.scene.add(this.city.group, this.traffic.group, this.pedestrians.group, this.bicyclists.group, this.skyLife.group);
 
     this.atmosphere.setShadowExtent(this.computeShadowExtent());
     this.cameras.onWorldChanged(this.city, this.traffic, resetHero);
@@ -423,6 +463,15 @@ export class DuskGridApp {
       this.simSettings.paused = !this.simSettings.paused;
       this.hud.syncSim(this.simSettings);
       this.hud.showToast(this.simSettings.paused ? 'Simulation paused' : 'Simulation resumed');
+    } else if (e.code === 'KeyU') {
+      const next = !this.simSettings.audioEnabled;
+      this.applySim({ audioEnabled: next });
+      this.hud.syncSim(this.simSettings);
+      this.hud.showToast(`City Audio: ${next ? 'ON' : 'OFF'}`);
+    } else if (e.code === 'KeyV') {
+      const next = !this.renderSettings.crt;
+      this.applyRender({ crt: next });
+      this.hud.showToast(`CRT Video: ${next ? 'ON' : 'OFF'}`);
     } else if (e.code === 'KeyR') {
       this.randomizeSeed();
     }
@@ -438,6 +487,10 @@ export class DuskGridApp {
     this.traffic.update(simDt, this.simTime, this.atmosphere.state, this.pedestrians);
     this.pedestrians.update(simDt, this.atmosphere.mood.rain, this.traffic.signals, this.simTime, this.traffic);
     this.bicyclists.update(simDt, this.simTime, this.atmosphere.state, this.traffic.signals, this.traffic, this.pedestrians);
+    this.skyLife.update(simDt, this.simTime, this.atmosphere.state);
+    const camPos = this.cameras.camera.position;
+    const camAlt = Math.max(0, camPos.y - this.city.groundHeight(camPos.x, camPos.z));
+    this.ambientAudio.update(camAlt, this.simSettings.paused);
     this.postfx?.setBloom(this.renderSettings.bloom, this.atmosphere.state.bloom);
     this.postfx?.render(dt);
   }
@@ -483,6 +536,7 @@ export class DuskGridApp {
       this.fpsAccum = 0;
       this.fpsFrames = 0;
       this.syncStats();
+      this.hud.tickDashcamClock();
     }
 
     if (this.traffic.selected >= 0) {
@@ -501,10 +555,12 @@ export class DuskGridApp {
     window.removeEventListener('resize', this.onResize);
     window.removeEventListener('keydown', this.onGlobalKeyDown);
     this.cameras.dispose();
+    this.ambientAudio.dispose();
     this.hud.dispose();
     this.traffic.dispose();
     this.pedestrians.dispose();
     this.bicyclists.dispose();
+    this.skyLife.dispose();
     this.city.dispose();
     this.renderer.dispose();
   }

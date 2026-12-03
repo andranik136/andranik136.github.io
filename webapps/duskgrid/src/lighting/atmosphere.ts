@@ -167,10 +167,14 @@ export class Atmosphere {
     this.fog.color.copy(f.fog).multiply(_tint).lerp(f.horizon, 0.15);
     this.fog.density = f.fogDensity * m.fog * (1 + m.rain * 0.6);
     this.renderer.toneMappingExposure = f.exposure * m.exposure;
-    this.scene.environmentIntensity = f.env * 0.9;
+    this.scene.environmentIntensity = Math.max(0.32, f.env * 1.15);
 
     // --- shared city uniforms
     const night = MathUtils.clamp((m.time - 0.35) / 0.4, 0, 1);
+    cityUniforms.uSkyZenith.value.copy(u.uZenith.value);
+    cityUniforms.uSkyHorizon.value.copy(u.uHorizon.value);
+    cityUniforms.uSunDir.value.copy(this.sunDir);
+    cityUniforms.uSunColor.value.copy(f.sunColor).multiplyScalar(MathUtils.clamp(f.sunI * 0.45, 0.06, 1.35));
     cityUniforms.uLampColor.value.set(m.lampTint);
     cityUniforms.uLampIntensity.value = f.lamps * m.lampIntensity * 2.6;
     cityUniforms.uNeonIntensity.value = m.neon * night * 3.2;

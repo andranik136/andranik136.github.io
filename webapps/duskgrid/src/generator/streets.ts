@@ -1,12 +1,12 @@
 import {
   BoxGeometry,
+  BufferGeometry,
   CanvasTexture,
   Color,
   ConeGeometry,
   CylinderGeometry,
   Euler,
   Group,
-  IcosahedronGeometry,
   InstancedMesh,
   LinearFilter,
   Matrix4,
@@ -14,9 +14,11 @@ import {
   MeshStandardMaterial,
   PlaneGeometry,
   Quaternion,
+  SRGBColorSpace,
   Vector3,
   Vector4,
 } from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { BIKE_LANE_OFFSET, CURB_HEIGHT, JUNCTION_CLEAR, PARKING_OFFSET } from '../config';
 import { RNG } from '../core/rng';
 import { createVehicleBundles, VehicleKind } from '../simulation/vehicleGeometry';
@@ -25,6 +27,7 @@ import { CityLayout } from './layout';
 import { TerrainField } from './terrain';
 import { patchCityMaterial } from './cityMaterials';
 import { SignSpec } from './buildings';
+import { buildTrees, TreePlacement, TreeSpecies } from './trees';
 
 const _m = new Matrix4();
 const _q = new Quaternion();
@@ -109,14 +112,12 @@ export function buildMarkings(layout: CityLayout, terrain: TerrainField): Instan
         }
       }
 
-      // Bike-lane center dashes & curbside parking stall ticks
+      // Curbside parking stall ticks (bike lane signs replace the old white center dashes)
       const count = Math.max(1, Math.floor((len + 3) / 7.5));
       const off = (len - (count * 7.5 - 3)) / 2;
       for (let d = 0; d < count; d++) {
         const c = s0 + off + d * 7.5 + 1.5;
         for (const sgn of [-1, 1]) {
-          decals.push({ x: c, z: lines[a] + sgn * BIKE_LANE_OFFSET, yaw: Math.PI / 2, w: 0.22, l: 1.6, color: white });
-          decals.push({ x: lines[a] + sgn * BIKE_LANE_OFFSET, z: c, yaw: 0, w: 0.22, l: 1.6, color: white });
           decals.push({ x: c - 1.5, z: lines[a] + sgn * PARKING_OFFSET, yaw: Math.PI / 2, w: 1.4, l: 0.14, color: white });
           decals.push({ x: lines[a] + sgn * PARKING_OFFSET, z: c - 1.5, yaw: 0, w: 1.4, l: 0.14, color: white });
         }
@@ -186,23 +187,202 @@ export function buildMarkings(layout: CityLayout, terrain: TerrainField): Instan
   return mesh;
 }
 
+function createBikeLaneSignTexture(): CanvasTexture {
+  const w = 256;
+  const h = 512;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d') as CanvasRenderingContext2D;
+  ctx.clearRect(0, 0, w, h);
+
+  const paint = '#eceee8';
+  ctx.fillStyle = paint;
+  ctx.strokeStyle = paint;
+
+  // Forward travel arrow (top half pointing up)
+  ctx.beginPath();
+  ctx.moveTo(128, 34);
+  ctx.lineTo(198, 120);
+  ctx.lineTo(154, 120);
+  ctx.lineTo(154, 206);
+  ctx.lineTo(102, 206);
+  ctx.lineTo(102, 120);
+  ctx.lineTo(58, 120);
+  ctx.closePath();
+  ctx.fill();
+
+  // Iconic MUTCD bicycle pavement stencil (lower half)
+  const wheelY = 406;
+  const rearX = 64;
+  const frontX = 192;
+  const wheelR = 40;
+
+  ctx.lineWidth = 11;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  // Rear & front wheels
+  for (const wx of [rearX, frontX]) {
+    ctx.beginPath();
+    ctx.arc(wx, wheelY, wheelR, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(wx, wheelY, 6, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Diamond bicycle frame + fork
+  const crankX = 116;
+  const seatTopX = 96;
+  const seatTopY = 330;
+  const frameRearTopX = 101;
+  const frameRearTopY = 348;
+  const headTopX = 169;
+  const headTopY = 344;
+  const steerX = 160;
+  const steerY = 312;
+
+  ctx.lineWidth = 10;
+  ctx.beginPath();
+  // Chainstay + seatstay
+  ctx.moveTo(rearX, wheelY);
+  ctx.lineTo(crankX, wheelY);
+  ctx.lineTo(frameRearTopX, frameRearTopY);
+  ctx.closePath();
+  // Main frame + fork
+  ctx.moveTo(crankX, wheelY);
+  ctx.lineTo(headTopX, headTopY);
+  ctx.lineTo(frameRearTopX, frameRearTopY);
+  ctx.moveTo(crankX, wheelY);
+  ctx.lineTo(seatTopX, seatTopY);
+  ctx.moveTo(frontX, wheelY);
+  ctx.lineTo(steerX, steerY);
+  ctx.stroke();
+
+  // Saddle
+  ctx.lineWidth = 12;
+  ctx.beginPath();
+  ctx.moveTo(76, 326);
+  ctx.lineTo(114, 326);
+  ctx.stroke();
+
+  // Handlebars
+  ctx.lineWidth = 10;
+  ctx.beginPath();
+  ctx.moveTo(steerX, steerY);
+  ctx.quadraticCurveTo(176, 304, 188, 316);
+  ctx.stroke();
+
+  // Subtle realistic road-paint wear speckles
+  ctx.globalCompositeOperation = 'destination-out';
+  let s = 1337;
+  const nextRand = () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 0xffffffff;
+  };
+  for (let i = 0; i < 420; i++) {
+    ctx.fillStyle = `rgba(0,0,0,${0.18 + nextRand() * 0.35})`;
+    ctx.fillRect(nextRand() * w, nextRand() * h, 1.5 + nextRand() * 2.5, 1.5 + nextRand() * 2.5);
+  }
+  ctx.globalCompositeOperation = 'source-over';
+
+  const tex = new CanvasTexture(canvas);
+  tex.colorSpace = SRGBColorSpace;
+  tex.anisotropy = 4;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/** Painted bicycle + directional arrow road stencil decals inside each protected bike lane. */
+export function buildBikeLaneSigns(
+  layout: CityLayout,
+  terrain: TerrainField,
+): { mesh: InstancedMesh; texture: CanvasTexture } {
+  const tex = createBikeLaneSignTexture();
+  const placements: { x: number; z: number; yaw: number }[] = [];
+  const { lines, n } = layout;
+  const segStart = JUNCTION_CLEAR + 3.2;
+
+  for (let a = 0; a <= n; a++) {
+    for (let k = 0; k < n; k++) {
+      const s0 = lines[k] + segStart;
+      const s1 = lines[k + 1] - segStart;
+      const len = s1 - s0;
+      if (len < 3.0) continue;
+
+      const signCount = Math.max(1, Math.round(len / 18));
+      const step = len / signCount;
+      for (let i = 0; i < signCount; i++) {
+        const c = s0 + (i + 0.5) * step;
+        for (const sgn of [-1, 1]) {
+          // X-road: bike lane at z = lines[a] + sgn * BIKE_LANE_OFFSET rides in +sgn X direction
+          placements.push({
+            x: c,
+            z: lines[a] + sgn * BIKE_LANE_OFFSET,
+            yaw: sgn > 0 ? Math.PI / 2 : -Math.PI / 2,
+          });
+          // Z-road: bike lane at x = lines[a] + sgn * BIKE_LANE_OFFSET rides in -sgn Z direction
+          placements.push({
+            x: lines[a] + sgn * BIKE_LANE_OFFSET,
+            z: c,
+            yaw: sgn < 0 ? 0 : Math.PI,
+          });
+        }
+      }
+    }
+  }
+
+  const geo = new PlaneGeometry(1, 1).rotateX(-Math.PI / 2).rotateY(Math.PI);
+  const mat = patchCityMaterial(
+    new MeshStandardMaterial({
+      map: tex,
+      transparent: true,
+      alphaTest: 0.12,
+      roughness: 0.72,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -4,
+      polygonOffsetUnits: -8,
+    }),
+    { key: 'bike-sign' },
+  );
+  const mesh = new InstancedMesh(geo, mat, Math.max(1, placements.length));
+  mesh.count = placements.length;
+  placements.forEach((p, idx) => {
+    surfaceQuaternion(terrain, p.x, p.z, p.yaw, _q);
+    _p.set(p.x, terrain.height(p.x, p.z) + 0.085, p.z);
+    _s.set(1.28, 1, 2.65);
+    _m.compose(_p, _q, _s);
+    mesh.setMatrixAt(idx, _m);
+  });
+  mesh.receiveShadow = true;
+  mesh.computeBoundingSphere();
+  mesh.name = 'bike-signs';
+  return { mesh, texture: tex };
+}
+
 /* ------------------------------------------------------- lamps and trees */
 
 export interface StreetProps {
   lampPoles: InstancedMesh;
   lampHeads: InstancedMesh;
   lampHeadMat: MeshBasicMaterial;
-  trunks: InstancedMesh;
-  crowns: InstancedMesh;
+  treeMeshes: InstancedMesh[];
+  treeCount: number;
   benches: InstancedMesh;
   hydrants: InstancedMesh;
   bins: InstancedMesh;
   lampPoints: { x: number; z: number }[];
 }
 
+const STREET_SPECIES: TreeSpecies[] = [0, 1, 2, 3, 4];
+const SIDEWALK_WEIGHTS = [0.38, 0.08, 0.22, 0.22, 0.10];
+const PARK_WEIGHTS = [0.32, 0.28, 0.16, 0.14, 0.10];
+
 export function buildStreetProps(layout: CityLayout, terrain: TerrainField, rng: RNG): StreetProps {
   const lamps: { x: number; z: number; yaw: number }[] = [];
-  const trees: { x: number; z: number; s: number }[] = [];
+  const trees: TreePlacement[] = [];
   const benchList: { x: number; z: number; yaw: number }[] = [];
   const hydrantList: { x: number; z: number; yaw: number }[] = [];
   const binList: { x: number; z: number }[] = [];
@@ -216,6 +396,7 @@ export function buildStreetProps(layout: CityLayout, terrain: TerrainField, rng:
       { ax: blk.x1, az: blk.z0, bx: blk.x1, bz: blk.z1, nx: 1, nz: 0, stagger: 0.5 },
     ];
     const treeP = blk.kind === 'park' ? 0.9 : blk.density > 0.7 ? 0.35 : 0.72;
+    const blockBoulevardSp = rng.weighted(STREET_SPECIES, SIDEWALK_WEIGHTS);
     for (const sd of sides) {
       const len = Math.hypot(sd.bx - sd.ax, sd.bz - sd.az);
       const dx = (sd.bx - sd.ax) / len;
@@ -234,7 +415,21 @@ export function buildStreetProps(layout: CityLayout, terrain: TerrainField, rng:
         // Keep clear of lamp positions.
         const rel = (s - 5 - sd.stagger * spacing) / spacing;
         if (Math.abs(rel - Math.round(rel)) < 0.15) continue;
-        trees.push({ x: sd.ax + dx * s - sd.nx * 1.9, z: sd.az + dz * s - sd.nz * 1.9, s: rng.range(0.85, 1.25) });
+        // Cohesion along block boulevards with organic species mixing
+        const sp = rng.chance(0.55) ? blockBoulevardSp : rng.weighted(STREET_SPECIES, SIDEWALK_WEIGHTS);
+        const scale =
+          sp === 3
+            ? rng.range(0.68, 1.18)
+            : sp === 4
+              ? rng.range(0.85, 1.40)
+              : rng.range(0.74, 1.32);
+        trees.push({
+          x: sd.ax + dx * s - sd.nx * 1.9,
+          z: sd.az + dz * s - sd.nz * 1.9,
+          scale,
+          species: sp,
+          inPark: false,
+        });
       }
       if ((blk.kind === 'park' || blk.kind === 'plaza' || rng.chance(0.45)) && len > 18) {
         const mid = len * 0.5 + rng.range(-3, 3);
@@ -252,12 +447,14 @@ export function buildStreetProps(layout: CityLayout, terrain: TerrainField, rng:
     if (blk.kind === 'park' || blk.kind === 'plaza') {
       const sw = layout.sidewalk + 1.5;
       const area = (blk.x1 - blk.x0 - 2 * sw) * (blk.z1 - blk.z0 - 2 * sw);
-      const count = Math.floor(area * (blk.kind === 'park' ? 0.014 : 0.004));
+      const count = Math.floor(area * (blk.kind === 'park' ? 0.017 : 0.0045));
       for (let t = 0; t < count; t++) {
         const x = rng.range(blk.x0 + sw, blk.x1 - sw);
         const z = rng.range(blk.z0 + sw, blk.z1 - sw);
         if (blk.kind === 'plaza' && Math.abs(x - blk.cx) < (blk.x1 - blk.x0) * 0.3 && Math.abs(z - blk.cz) < (blk.z1 - blk.z0) * 0.3) continue;
-        trees.push({ x, z, s: rng.range(0.95, 1.55) });
+        const sp = rng.weighted(STREET_SPECIES, PARK_WEIGHTS);
+        const scale = blk.kind === 'park' ? rng.range(0.85, 1.90) : rng.range(0.80, 1.35);
+        trees.push({ x, z, scale, species: sp, inPark: blk.kind === 'park' });
       }
     }
   }
@@ -293,43 +490,8 @@ export function buildStreetProps(layout: CityLayout, terrain: TerrainField, rng:
   lampPoles.computeBoundingSphere();
   lampHeads.computeBoundingSphere();
 
-  // Multi-branch tree trunk + sidewalk iron tree-grate + root flare
-  const trunkGeo = mergeColored([
-    { geo: new BoxGeometry(1.15, 0.05, 1.15).translate(0, 0.025, 0), color: '#272a2f' },
-    { geo: new CylinderGeometry(0.16, 0.25, 0.9, 6).translate(0, 0.45, 0), color: '#4d3728' },
-    { geo: new CylinderGeometry(0.11, 0.16, 2.0, 6).translate(0, 1.85, 0), color: '#563e2d' },
-    { geo: new CylinderGeometry(0.06, 0.10, 1.25, 5).rotateZ(0.55).translate(-0.34, 2.85, 0.1), color: '#563e2d' },
-    { geo: new CylinderGeometry(0.06, 0.10, 1.25, 5).rotateZ(-0.52).translate(0.32, 2.85, -0.14), color: '#563e2d' },
-    { geo: new CylinderGeometry(0.06, 0.09, 1.15, 5).rotateX(0.48).translate(0.04, 2.90, 0.30), color: '#563e2d' },
-  ]);
-  // Multi-lobed foliage canopy with sunlit upper crown & shaded underside
-  const crownGeo = mergeColored([
-    { geo: new IcosahedronGeometry(1.28, 1).scale(1.05, 0.92, 1.05).translate(0, 4.35, 0), color: '#ffffff' },
-    { geo: new IcosahedronGeometry(0.95, 1).translate(-0.78, 3.65, 0.22), color: '#dbe6d5' },
-    { geo: new IcosahedronGeometry(0.92, 1).translate(0.75, 3.72, -0.25), color: '#e2ecdc' },
-    { geo: new IcosahedronGeometry(0.86, 1).translate(0.12, 3.68, 0.72), color: '#d4e0ce' },
-    { geo: new IcosahedronGeometry(0.88, 1).translate(-0.15, 3.80, -0.70), color: '#e4eedf' },
-  ]);
-  const trunkMat = patchCityMaterial(new MeshStandardMaterial({ vertexColors: true, roughness: 0.9 }), { key: 'prop-trunk' });
-  const crownMat = patchCityMaterial(new MeshStandardMaterial({ vertexColors: true, roughness: 0.86, flatShading: true }), { key: 'prop-crown' });
-  const trunks = new InstancedMesh(trunkGeo, trunkMat, Math.max(1, trees.length));
-  const crowns = new InstancedMesh(crownGeo, crownMat, Math.max(1, trees.length));
-  trunks.count = crowns.count = trees.length;
-  const greens = ['#2f5a2a', '#3b6b2f', '#2a4d2c', '#4a6e33', '#35552a', '#48612b'];
-  trees.forEach((t, i) => {
-    _q.setFromAxisAngle(new Vector3(0, 1, 0), rng.range(0, Math.PI * 2));
-    const y = terrain.height(t.x, t.z) + CURB_HEIGHT;
-    _p.set(t.x, y, t.z);
-    _m.compose(_p, _q, _s.set(t.s, t.s * rng.range(0.92, 1.22), t.s));
-    trunks.setMatrixAt(i, _m);
-    crowns.setMatrixAt(i, _m);
-    crowns.setColorAt(i, _c.set(rng.pick(greens)).offsetHSL(rng.range(-0.02, 0.02), 0, rng.range(-0.04, 0.04)));
-  });
-  if (crowns.instanceColor) crowns.instanceColor.needsUpdate = true;
-  trunks.castShadow = crowns.castShadow = true;
-  crowns.receiveShadow = true;
-  trunks.computeBoundingSphere();
-  crowns.computeBoundingSphere();
+  // Multi-species trees (Oak/Maple, Conifer, Silver Birch, Cherry Blossom, Cypress) + sidewalk grates
+  const { meshes: treeMeshes, count: treeCount } = buildTrees(trees, terrain, rng);
 
   // Sidewalk & park benches
   const benchGeo = mergeColored([
@@ -385,7 +547,7 @@ export function buildStreetProps(layout: CityLayout, terrain: TerrainField, rng:
   bins.castShadow = true;
   bins.computeBoundingSphere();
 
-  return { lampPoles, lampHeads, lampHeadMat, trunks, crowns, benches, hydrants, bins, lampPoints };
+  return { lampPoles, lampHeads, lampHeadMat, treeMeshes, treeCount, benches, hydrants, bins, lampPoints };
 }
 
 /* -------------------------------------------------------- traffic signals */
@@ -397,9 +559,43 @@ export interface SignalEntry {
 
 export interface SignalProps {
   poles: InstancedMesh;
-  heads: InstancedMesh;
+  redHeads: InstancedMesh;
+  yellowHeads: InstancedMesh;
+  greenHeads: InstancedMesh;
   headMat: MeshBasicMaterial;
   entries: SignalEntry[];
+}
+
+function pushSignalHousingParts(
+  parts: { geo: BufferGeometry; color: string }[],
+  cx: number,
+  cy: number,
+  w: number,
+  h: number,
+  d: number,
+  visorLen: number,
+  lensR: number,
+  lensYs: [number, number, number],
+): void {
+  const zBack = -d * 0.5 + 0.04;
+  const zBody = 0.04;
+  const zFront = zBody + d * 0.5;
+  // Yellow retroreflective border + matte-black backplate
+  parts.push(
+    { geo: new BoxGeometry(w + 0.22, h + 0.22, 0.035).translate(cx, cy, zBack - 0.025), color: '#d9a91e' },
+    { geo: new BoxGeometry(w + 0.14, h + 0.14, 0.045).translate(cx, cy, zBack), color: '#111317' },
+    // Main 3-compartment housing body
+    { geo: new BoxGeometry(w, h, d).translate(cx, cy, zBody), color: '#1a1e24' },
+  );
+  // Dark unlit recess sockets + hooded top visor + side glare shields around each lens
+  for (const ly of lensYs) {
+    parts.push(
+      { geo: new CylinderGeometry(lensR + 0.015, lensR + 0.015, 0.02, 12).rotateX(Math.PI / 2).translate(cx, ly, zFront + 0.005), color: '#090a0d' },
+      { geo: new BoxGeometry(w - 0.06, 0.035, visorLen).translate(cx, ly + lensR + 0.025, zFront + visorLen * 0.5), color: '#16191f' },
+      { geo: new BoxGeometry(0.03, lensR * 1.4, visorLen * 0.85).translate(cx - lensR - 0.025, ly + 0.02, zFront + visorLen * 0.42), color: '#16191f' },
+      { geo: new BoxGeometry(0.03, lensR * 1.4, visorLen * 0.85).translate(cx + lensR + 0.025, ly + 0.02, zFront + visorLen * 0.42), color: '#16191f' },
+    );
+  }
 }
 
 export function buildSignals(layout: CityLayout, terrain: TerrainField): SignalProps {
@@ -433,39 +629,79 @@ export function buildSignals(layout: CityLayout, terrain: TerrainField): SignalP
       }
     }
   }
-  const poleGeo = mergeColored([
-    // Flanged base + vertical mast
-    { geo: new CylinderGeometry(0.16, 0.21, 0.35, 8).translate(0, 0.175, 0), color: '#1b1e23' },
-    { geo: new CylinderGeometry(0.09, 0.12, 5.55, 8).translate(0, 2.80, 0), color: '#272b32' },
-    // Horizontal cantilevered mast arm extending over bike + parking lanes into moving lane (-X)
-    { geo: new CylinderGeometry(0.058, 0.085, 7.35, 6).rotateZ(Math.PI / 2).translate(-3.65, 5.45, 0), color: '#272b32' },
-    // Pedestrian crosswalk box on the post
-    { geo: new BoxGeometry(0.24, 0.42, 0.24).translate(0, 2.35, 0.12), color: '#16181c' },
-    // 3-lens vertical signal housing over the moving lane (-X) + sun visors
-    { geo: new BoxGeometry(0.44, 1.16, 0.32).translate(-6.85, 4.82, 0), color: '#14161a' },
-    { geo: new BoxGeometry(0.38, 0.06, 0.22).translate(-6.85, 5.24, 0.22), color: '#1a1d22' },
-    { geo: new BoxGeometry(0.38, 0.06, 0.22).translate(-6.85, 4.88, 0.22), color: '#1a1d22' },
-    { geo: new BoxGeometry(0.38, 0.06, 0.22).translate(-6.85, 4.52, 0.22), color: '#1a1d22' },
-  ]);
-  const poleMat = patchCityMaterial(new MeshStandardMaterial({ vertexColors: true, roughness: 0.55, metalness: 0.45 }), { key: 'prop' });
-  const headGeo = new CylinderGeometry(0.13, 0.13, 0.05, 10).rotateX(Math.PI / 2).translate(-6.85, 4.82, 0.17);
+
+  const overheadX = -6.7;
+  const overheadLensYs: [number, number, number] = [5.40, 5.02, 4.64];
+  const poleX = -0.34;
+  const poleLensYs: [number, number, number] = [3.73, 3.42, 3.11];
+
+  const poleParts: { geo: BufferGeometry; color: string }[] = [
+    // Octagonal cast-iron base plinth + vertical tapered steel mast + finial cap
+    { geo: new CylinderGeometry(0.24, 0.28, 0.10, 8).translate(0, 0.05, 0), color: '#171a1f' },
+    { geo: new CylinderGeometry(0.18, 0.23, 0.30, 8).translate(0, 0.24, 0), color: '#1e2228' },
+    { geo: new CylinderGeometry(0.095, 0.135, 5.75, 10).translate(0, 2.88, 0), color: '#2b3038' },
+    { geo: new CylinderGeometry(0.11, 0.11, 0.08, 10).translate(0, 5.78, 0), color: '#1e2228' },
+    // Mast electrical cabinet + pedestrian crosswalk box
+    { geo: new BoxGeometry(0.22, 0.56, 0.28).translate(0.16, 1.45, -0.02), color: '#3b424d' },
+    { geo: new BoxGeometry(0.26, 0.36, 0.22).translate(0, 2.38, 0.16), color: '#15181c' },
+    { geo: new BoxGeometry(0.22, 0.26, 0.02).translate(0, 2.38, 0.275), color: '#2b241d' },
+    { geo: new BoxGeometry(0.24, 0.04, 0.14).translate(0, 2.54, 0.31), color: '#181b20' },
+    // Cantilevered tapered mast arm tilted slightly upward (-X over lanes) + mounting gusset
+    { geo: new CylinderGeometry(0.062, 0.095, 7.45, 8).rotateZ(Math.PI / 2 - 0.055).translate(-3.68, 5.65, 0), color: '#2b3038' },
+    { geo: new CylinderGeometry(0.14, 0.14, 0.28, 8).translate(0, 5.45, 0), color: '#1f2329' },
+    { geo: new BoxGeometry(1.05, 0.07, 0.08).rotateZ(-0.42).translate(-0.46, 5.26, 0), color: '#242930' },
+    // Highway green street-name sign blade mounted along the mast arm
+    { geo: new BoxGeometry(2.22, 0.48, 0.03).translate(-3.45, 5.64, 0.07), color: '#dbe2ea' },
+    { geo: new BoxGeometry(2.14, 0.41, 0.04).translate(-3.45, 5.64, 0.08), color: '#145c38' },
+    // Overhead head hanger bracket + pole-side mounting brackets
+    { geo: new CylinderGeometry(0.04, 0.04, 0.26, 6).translate(overheadX, 5.74, 0), color: '#1e2228' },
+    { geo: new BoxGeometry(0.32, 0.05, 0.06).translate(-0.18, 3.88, 0), color: '#232830' },
+    { geo: new BoxGeometry(0.32, 0.05, 0.06).translate(-0.18, 2.96, 0), color: '#232830' },
+  ];
+
+  // Primary overhead 3-lens signal head + secondary lower pole-side 3-lens signal head
+  pushSignalHousingParts(poleParts, overheadX, 5.02, 0.46, 1.24, 0.28, 0.24, 0.135, overheadLensYs);
+  pushSignalHousingParts(poleParts, poleX, 3.42, 0.36, 0.98, 0.24, 0.20, 0.105, poleLensYs);
+
+  const poleGeo = mergeColored(poleParts);
+  const poleMat = patchCityMaterial(new MeshStandardMaterial({ vertexColors: true, roughness: 0.52, metalness: 0.48 }), { key: 'prop' });
+
+  const makeLensGeo = (idx: 0 | 1 | 2): BufferGeometry => {
+    const g1 = new CylinderGeometry(0.135, 0.135, 0.045, 12).rotateX(Math.PI / 2).translate(overheadX, overheadLensYs[idx], 0.205);
+    const g2 = new CylinderGeometry(0.105, 0.105, 0.04, 12).rotateX(Math.PI / 2).translate(poleX, poleLensYs[idx], 0.18);
+    const merged = mergeGeometries([g1, g2], false);
+    g1.dispose();
+    g2.dispose();
+    if (!merged) throw new Error('buildSignals: failed to merge lens geometry');
+    return merged;
+  };
+
   const headMat = new MeshBasicMaterial({ color: 0xffffff });
   const count = Math.max(1, items.length);
   const poles = new InstancedMesh(poleGeo, poleMat, count);
-  const heads = new InstancedMesh(headGeo, headMat, count);
-  poles.count = heads.count = items.length;
+  const redHeads = new InstancedMesh(makeLensGeo(0), headMat, count);
+  const yellowHeads = new InstancedMesh(makeLensGeo(1), headMat, count);
+  const greenHeads = new InstancedMesh(makeLensGeo(2), headMat, count);
+  poles.count = redHeads.count = yellowHeads.count = greenHeads.count = items.length;
+
   items.forEach((it, idx) => {
     _q.setFromAxisAngle(new Vector3(0, 1, 0), it.yaw);
     _p.set(it.x, terrain.height(it.x, it.z) + CURB_HEIGHT, it.z);
     _m.compose(_p, _q, _s.set(1, 1, 1));
     poles.setMatrixAt(idx, _m);
-    heads.setMatrixAt(idx, _m);
-    heads.setColorAt(idx, _c.setRGB(1, 0, 0));
+    redHeads.setMatrixAt(idx, _m);
+    yellowHeads.setMatrixAt(idx, _m);
+    greenHeads.setMatrixAt(idx, _m);
+    redHeads.setColorAt(idx, _c.setRGB(1, 0.07, 0.04));
+    yellowHeads.setColorAt(idx, _c.setRGB(0.07, 0.052, 0.008));
+    greenHeads.setColorAt(idx, _c.setRGB(0.012, 0.055, 0.025));
   });
   poles.castShadow = true;
   poles.computeBoundingSphere();
-  heads.computeBoundingSphere();
-  return { poles, heads, headMat, entries: items.map((i) => i.e) };
+  redHeads.computeBoundingSphere();
+  yellowHeads.computeBoundingSphere();
+  greenHeads.computeBoundingSphere();
+  return { poles, redHeads, yellowHeads, greenHeads, headMat, entries: items.map((i) => i.e) };
 }
 
 /* ------------------------------------------------------------- light maps */
@@ -631,9 +867,14 @@ export function buildParkedCars(layout: CityLayout, terrain: TerrainField, rng: 
     new MeshStandardMaterial({ vertexColors: true, roughness: 0.52, metalness: 0.28 }),
     { key: 'veh-trim' },
   );
+  const glassMat = patchCityMaterial(
+    new MeshStandardMaterial({ color: 0xffffff, vertexColors: true, roughness: 0.05, metalness: 0.18 }),
+    { key: 'veh-glass', glass: true },
+  );
 
   const bodies: InstancedMesh[] = [];
   const details: InstancedMesh[] = [];
+  const glasses: InstancedMesh[] = [];
   const slots = [0, 0, 0, 0];
 
   PARKED_KINDS.forEach((kind, kIdx) => {
@@ -641,15 +882,20 @@ export function buildParkedCars(layout: CityLayout, terrain: TerrainField, rng: 
     const cap = Math.max(1, counts[kIdx]);
     const body = new InstancedMesh(bundle.body, paintMat, cap);
     const detail = new InstancedMesh(bundle.details, detailMat, cap);
-    body.count = detail.count = counts[kIdx];
+    const glass = new InstancedMesh(bundle.glass, glassMat, cap);
+    body.count = detail.count = glass.count = counts[kIdx];
     for (const m of [body, detail]) {
       m.castShadow = true;
       m.receiveShadow = true;
       m.frustumCulled = false;
     }
+    glass.castShadow = false;
+    glass.receiveShadow = true;
+    glass.frustumCulled = false;
     bodies.push(body);
     details.push(detail);
-    group.add(body, detail);
+    glasses.push(glass);
+    group.add(body, detail, glass);
   });
 
   // Dispose unused headlight/taillight/sign geometries from bundles not attached to meshes
@@ -657,6 +903,7 @@ export function buildParkedCars(layout: CityLayout, terrain: TerrainField, rng: 
     if (!PARKED_KINDS.includes(idx as VehicleKind)) {
       bundle.body.dispose();
       bundle.details.dispose();
+      bundle.glass.dispose();
     }
     bundle.headlights.dispose();
     bundle.taillights.dispose();
@@ -676,6 +923,7 @@ export function buildParkedCars(layout: CityLayout, terrain: TerrainField, rng: 
     bodies[p.kindIdx].setMatrixAt(slot, _m);
     bodies[p.kindIdx].setColorAt(slot, p.color);
     details[p.kindIdx].setMatrixAt(slot, _m);
+    glasses[p.kindIdx].setMatrixAt(slot, _m);
   }
 
   for (let k = 0; k < PARKED_KINDS.length; k++) {
@@ -683,6 +931,7 @@ export function buildParkedCars(layout: CityLayout, terrain: TerrainField, rng: 
     bodies[k].instanceMatrix.needsUpdate = true;
     if (bodies[k].instanceColor) bodies[k].instanceColor!.needsUpdate = true;
     details[k].instanceMatrix.needsUpdate = true;
+    glasses[k].instanceMatrix.needsUpdate = true;
   }
 
   return group;

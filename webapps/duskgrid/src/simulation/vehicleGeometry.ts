@@ -1,4 +1,4 @@
-import { BoxGeometry, BufferGeometry, CanvasTexture, CylinderGeometry, ExtrudeGeometry, Shape, TorusGeometry } from 'three';
+import { BoxGeometry, BufferGeometry, CanvasTexture, ClampToEdgeWrapping, CylinderGeometry, ExtrudeGeometry, Shape, SRGBColorSpace, TorusGeometry } from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { mergeColored } from '../generator/geometry';
 
@@ -16,6 +16,7 @@ export type VehicleKind = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
 export interface VehicleModelBundle {
   body: BufferGeometry;
   details: BufferGeometry;
+  glass: BufferGeometry;
   headlights: BufferGeometry;
   taillights: BufferGeometry;
   sign?: BufferGeometry;
@@ -231,6 +232,22 @@ function mergeLights(boxes: [number, number, number, number, number, number][]):
   return mergeGeometries(list) as BufferGeometry;
 }
 
+const GLASS_BASE = '#4f7191';
+
+/** Partition exterior trim parts from window glass geometry so glass receives its own sky-reflecting shader. */
+function splitDetailsAndGlass(parts: ColoredPart[]): { details: BufferGeometry; glass: BufferGeometry } {
+  const detailParts: ColoredPart[] = [];
+  const glassParts: ColoredPart[] = [];
+  for (const p of parts) {
+    if (p.color === GLASS) glassParts.push({ geo: p.geo, color: GLASS_BASE });
+    else detailParts.push(p);
+  }
+  return {
+    details: mergeColored(detailParts),
+    glass: glassParts.length ? mergeColored(glassParts) : new BoxGeometry(0, 0, 0),
+  };
+}
+
 /* ---------------------------------------------------------- 0: Sedan (4.66m) */
 
 function buildSedan(includeStaticWheels: boolean): VehicleModelBundle {
@@ -274,7 +291,7 @@ function buildSedan(includeStaticWheels: boolean): VehicleModelBundle {
     },
   ]);
 
-  const details = mergeColored([
+  const { details, glass } = splitDetailsAndGlass([
     {
       geo: extrudeSideProfile(
         [
@@ -324,6 +341,7 @@ function buildSedan(includeStaticWheels: boolean): VehicleModelBundle {
   return {
     body,
     details,
+    glass,
     headlights,
     taillights,
     wheel: buildWheelGeometry(wheelR, wheelW, false),
@@ -378,7 +396,7 @@ function buildTaxi(includeStaticWheels: boolean): VehicleModelBundle {
     },
   ]);
 
-  const details = mergeColored([
+  const { details, glass } = splitDetailsAndGlass([
     {
       geo: extrudeSideProfile(
         [
@@ -436,6 +454,7 @@ function buildTaxi(includeStaticWheels: boolean): VehicleModelBundle {
   return {
     body,
     details,
+    glass,
     headlights,
     taillights,
     sign,
@@ -493,7 +512,7 @@ function buildSUV(includeStaticWheels: boolean): VehicleModelBundle {
     { geo: new BoxGeometry(W * 0.76, 0.06, 0.18).translate(0, 1.70, -2.06), color: '#ffffff' },
   ]);
 
-  const details = mergeColored([
+  const { details, glass } = splitDetailsAndGlass([
     {
       geo: extrudeSideProfile(
         [
@@ -544,6 +563,7 @@ function buildSUV(includeStaticWheels: boolean): VehicleModelBundle {
   return {
     body,
     details,
+    glass,
     headlights,
     taillights,
     wheel: buildWheelGeometry(wheelR, wheelW, false),
@@ -597,7 +617,7 @@ function buildPickup(includeStaticWheels: boolean): VehicleModelBundle {
     },
   ]);
 
-  const details = mergeColored([
+  const { details, glass } = splitDetailsAndGlass([
     {
       geo: extrudeSideProfile(
         [
@@ -647,6 +667,7 @@ function buildPickup(includeStaticWheels: boolean): VehicleModelBundle {
   return {
     body,
     details,
+    glass,
     headlights,
     taillights,
     wheel: buildWheelGeometry(wheelR, wheelW, false),
@@ -689,7 +710,7 @@ function buildVan(includeStaticWheels: boolean): VehicleModelBundle {
     },
   ]);
 
-  const details = mergeColored([
+  const { details, glass } = splitDetailsAndGlass([
     { geo: new BoxGeometry(W * 0.84, 0.03, 1.06).rotateX(0.95).translate(0, 1.82, 1.66), color: GLASS },
     {
       geo: extrudeSideProfile(
@@ -733,6 +754,7 @@ function buildVan(includeStaticWheels: boolean): VehicleModelBundle {
   return {
     body,
     details,
+    glass,
     headlights,
     taillights,
     wheel: buildWheelGeometry(wheelR, wheelW, false),
@@ -775,7 +797,7 @@ function buildBus(includeStaticWheels: boolean): VehicleModelBundle {
     },
   ]);
 
-  const details: ColoredPart[] = [
+  const detailsParts: ColoredPart[] = [
     { geo: new BoxGeometry(W - 0.20, 0.05, 10.6).translate(0, 3.07, -0.05), color: BUS_ROOF },
     { geo: new BoxGeometry(1.70, 0.22, 2.30).translate(0, 3.16, 1.2), color: HVAC },
     { geo: new BoxGeometry(1.70, 0.22, 2.30).translate(0, 3.16, -2.3), color: HVAC },
@@ -814,9 +836,12 @@ function buildBus(includeStaticWheels: boolean): VehicleModelBundle {
 
   const sign = new BoxGeometry(1.48, 0.22, 0.04).translate(0, 2.66, 5.68);
 
+  const { details, glass } = splitDetailsAndGlass(detailsParts);
+
   return {
     body,
-    details: mergeColored(details),
+    details,
+    glass,
     headlights,
     taillights,
     sign,
@@ -846,7 +871,7 @@ function buildPolice(includeStaticWheels: boolean): VehicleModelBundle {
     { geo: new BoxGeometry(W * 0.78, 0.06, 1.18).translate(0, 1.42, -0.32), color: '#ffffff' },
   ]);
 
-  const details = mergeColored([
+  const { details, glass } = splitDetailsAndGlass([
     {
       geo: extrudeLowerBodyWithArches(
         [
@@ -951,6 +976,7 @@ function buildPolice(includeStaticWheels: boolean): VehicleModelBundle {
   return {
     body,
     details,
+    glass,
     headlights,
     taillights,
     lightbarRed,
@@ -1007,7 +1033,7 @@ function buildPizzaCar(includeStaticWheels: boolean): VehicleModelBundle {
     },
   ]);
 
-  const details = mergeColored([
+  const { details, glass } = splitDetailsAndGlass([
     {
       geo: extrudeSideProfile(
         [
@@ -1062,6 +1088,7 @@ function buildPizzaCar(includeStaticWheels: boolean): VehicleModelBundle {
   return {
     body,
     details,
+    glass,
     headlights,
     taillights,
     sign,
@@ -1087,29 +1114,78 @@ export function createVehicleBundles(includeStaticWheels = true): VehicleModelBu
   ];
 }
 
-/** Soft elongated cone texture for headlight pools on the road. */
+/** Smooth C1 Hermite interpolation for analytical light falloff. */
+function smoothstep(e0: number, e1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+  return t * t * (3 - 2 * t);
+}
+
+/** Realistic dual-lamp feathered headlight pool texture with zero hard cutoffs on any border. */
 export function createBeamTexture(): CanvasTexture {
-  const w = 128;
+  const w = 256;
   const h = 256;
   const c = document.createElement('canvas');
   c.width = w;
   c.height = h;
   const ctx = c.getContext('2d') as CanvasRenderingContext2D;
-  const g = ctx.createRadialGradient(w / 2, -h * 0.05, 4, w / 2, -h * 0.05, h * 1.0);
-  g.addColorStop(0, 'rgba(255,255,255,1)');
-  g.addColorStop(0.35, 'rgba(255,255,255,0.55)');
-  g.addColorStop(1, 'rgba(255,255,255,0)');
-  ctx.fillStyle = g;
-  ctx.fillRect(0, 0, w, h);
-  ctx.globalCompositeOperation = 'destination-in';
-  const lg = ctx.createLinearGradient(0, 0, w, 0);
-  lg.addColorStop(0, 'rgba(0,0,0,0)');
-  lg.addColorStop(0.3, 'rgba(0,0,0,1)');
-  lg.addColorStop(0.7, 'rgba(0,0,0,1)');
-  lg.addColorStop(1, 'rgba(0,0,0,0)');
-  ctx.fillStyle = lg;
-  ctx.fillRect(0, 0, w, h);
+  const img = ctx.createImageData(w, h);
+  const data = img.data;
+
+  for (let py = 0; py < h; py++) {
+    // t = 0 near bumper (-Z), t = 1 far down the road (+Z)
+    const t = (py + 0.5) / h;
+    const d = Math.max(0, t - 0.06);
+    const nearFade = smoothstep(0.02, 0.20, t);
+
+    // Asymmetric dual headlight beams: right/curbside (-X) projects slightly wider & farther
+    const cxCurb = -0.095 - d * 0.11;
+    const cxDriver = 0.095 + d * 0.07;
+    const sigmaX = 0.068 + d * 0.22;
+    const sigmaInv = 1 / sigmaX;
+    const haloSigmaInv = 1 / (0.16 + d * 0.28);
+
+    // Cubic-power longitudinal decay + gentle far feather so intensity vanishes smoothly well before t = 1
+    const tailFade = smoothstep(1.0, 0.52, t);
+    const longFadeCurb = Math.pow(Math.max(0, 1 - Math.max(0, t - 0.06) / 0.88), 2.8) * tailFade;
+    const longFadeDriver = Math.pow(Math.max(0, 1 - Math.max(0, t - 0.06) / 0.78), 2.8) * tailFade;
+    const haloLong = Math.pow(Math.max(0, 1 - t / 0.88), 2.6) * smoothstep(0.03, 0.22, t) * tailFade;
+
+    for (let px = 0; px < w; px++) {
+      const u = (px + 0.5) / w;
+      const x = (u - 0.5) * 2;
+      const edgeX = smoothstep(0.0, 0.20, u) * smoothstep(1.0, 0.80, u);
+
+      const dxCurb = (x - cxCurb) * sigmaInv;
+      const dxDriver = (x - cxDriver) * sigmaInv;
+      const gCurb = Math.exp(-0.5 * dxCurb * dxCurb) * longFadeCurb;
+      const gDriver = Math.exp(-0.5 * dxDriver * dxDriver) * longFadeDriver;
+      const hx = x * haloSigmaInv;
+      const gHalo = 0.22 * Math.exp(-0.5 * hx * hx) * haloLong;
+
+      const raw = nearFade * (gCurb + gDriver) + gHalo;
+      // Apply perceptual gamma curve on alpha so linear-to-sRGB display never shows an outer cutoff ring
+      const linearFade = (1 - Math.exp(-raw * 1.65)) * edgeX;
+      const intensity = Math.pow(Math.max(0, linearFade), 1.45);
+
+      const coreMix = Math.min(1, linearFade * 1.4);
+      const r = 255;
+      const g = Math.round(210 + (248 - 210) * coreMix);
+      const b = Math.round(148 + (230 - 148) * coreMix);
+      const a = Math.max(0, Math.min(255, Math.round(intensity * 255)));
+
+      const idx = (py * w + px) * 4;
+      data[idx] = r;
+      data[idx + 1] = g;
+      data[idx + 2] = b;
+      data[idx + 3] = a;
+    }
+  }
+
+  ctx.putImageData(img, 0, 0);
   const tex = new CanvasTexture(c);
+  tex.wrapS = ClampToEdgeWrapping;
+  tex.wrapT = ClampToEdgeWrapping;
+  tex.colorSpace = SRGBColorSpace;
   tex.needsUpdate = true;
   return tex;
 }

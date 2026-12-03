@@ -137,8 +137,14 @@ export class HUD {
   private droneSpeedBinding!: RangeBinding;
   private pixelRatioBinding!: RangeBinding;
   private pauseCheck!: HTMLInputElement;
+  private audioCheck!: HTMLInputElement;
   private bloomCheck!: HTMLInputElement;
   private shadowsCheck!: HTMLInputElement;
+  private crtCheck!: HTMLInputElement;
+  private dashcamCrtCheck!: HTMLInputElement;
+  private readonly crtOverlayEl: HTMLDivElement;
+  private readonly crtTimeEl: HTMLElement;
+  private readonly crtTeleEl: HTMLElement;
 
   private cityDraft: CitySettings;
   private activePresetName: string | null = 'Golden Dusk';
@@ -161,6 +167,17 @@ export class HUD {
 
     this.hudEl = el('div', 'dg-hud');
     this.root.appendChild(this.hudEl);
+
+    // ---- Frameless Vice City Dashcam CRT Viewfinder Overlay (visible when CRT + Dashcam are active)
+    this.crtOverlayEl = el('div', 'dg-crt-overlay hidden');
+    const recBox = el('div', 'dg-crt-rec');
+    const recRow = el('div', 'dg-crt-rec-row');
+    recRow.append(el('span', 'dg-crt-dot'), textEl('span', '', 'REC · DASHCAM CH-02'));
+    this.crtTimeEl = textEl('div', 'dg-crt-stamp', 'CAM 02 · 00:00:00');
+    recBox.append(recRow, this.crtTimeEl);
+    this.crtTeleEl = textEl('div', 'dg-crt-tele', '0 KM/H · 0 MPH');
+    this.crtOverlayEl.append(recBox, this.crtTeleEl);
+    this.hudEl.appendChild(this.crtOverlayEl);
 
     this.toastEl = el('div', 'dg-toast');
     this.root.appendChild(this.toastEl);
@@ -351,7 +368,10 @@ export class HUD {
       this.dashcamVehicleEl,
       dashBtns,
       this.dashcamFovBinding.input.closest('.dg-row') as HTMLElement,
-      textEl('div', 'dg-hint', 'Wide-angle moving car POV · Drag to glance left/right'),
+      textEl('div', 'dg-hint', 'Wide-angle moving car POV · Press V for CRT · Drag to glance'),
+    );
+    this.dashcamCrtCheck = this.addToggle(this.dashcamBox, 'CRT Video Effect (V)', initialRender.crt, (v) =>
+      this.cb.onRenderChange({ crt: v }),
     );
 
     // 3: FPV Drone Mode context
@@ -544,6 +564,7 @@ export class HUD {
     this.addSimSlider(simCard, 'trafficDensity', 'Traffic Density', 0, 1, 0.05, initialSim.trafficDensity, (v) => `${Math.round(v * 100)}%`);
     this.addSimSlider(simCard, 'pedestrianDensity', 'Pedestrians', 0, 1, 0.05, initialSim.pedestrianDensity, (v) => `${Math.round(v * 100)}%`);
     this.addSimSlider(simCard, 'simSpeed', 'Sim Speed', 0, 3, 0.1, initialSim.simSpeed, (v) => `${v.toFixed(1)}×`);
+    this.addSimSlider(simCard, 'audioVolume', 'City Audio Volume', 0, 1, 0.05, initialSim.audioVolume, (v) => `${Math.round(v * 100)}%`);
 
     this.pixelRatioBinding = this.makeRange(
       'Resolution Scale',
@@ -557,8 +578,10 @@ export class HUD {
     simCard.appendChild(this.pixelRatioBinding.input.closest('.dg-row') as HTMLElement);
 
     this.pauseCheck = this.addToggle(simCard, 'Pause Simulation (P)', initialSim.paused, (v) => this.cb.onSimChange({ paused: v }));
+    this.audioCheck = this.addToggle(simCard, 'Ambient City Audio (U)', initialSim.audioEnabled, (v) => this.cb.onSimChange({ audioEnabled: v }));
     this.bloomCheck = this.addToggle(simCard, 'HDR Bloom', initialRender.bloom, (v) => this.cb.onRenderChange({ bloom: v }));
     this.shadowsCheck = this.addToggle(simCard, 'Sun Shadows', initialRender.shadows, (v) => this.cb.onRenderChange({ shadows: v }));
+    this.crtCheck = this.addToggle(simCard, 'CRT Video Effect (V)', initialRender.crt, (v) => this.cb.onRenderChange({ crt: v }));
     menuGrid.appendChild(simCard);
 
     this.syncPresets(presets, this.activePresetName);
@@ -1022,22 +1045,44 @@ export class HUD {
       b.valueEl.textContent = b.format(v);
     }
     this.pauseCheck.checked = sim.paused;
+    this.audioCheck.checked = sim.audioEnabled;
   }
 
   syncRender(render: RenderSettings): void {
     this.bloomCheck.checked = render.bloom;
     this.shadowsCheck.checked = render.shadows;
+    this.crtCheck.checked = render.crt;
+    this.dashcamCrtCheck.checked = render.crt;
     this.pixelRatioBinding.input.value = String(render.pixelRatio);
     this.pixelRatioBinding.valueEl.textContent = this.pixelRatioBinding.format(render.pixelRatio);
+  }
+
+  syncCrtOverlay(crt: boolean, mode: CameraMode): void {
+    const show = crt && mode === 'dashcam';
+    this.crtOverlayEl.classList.toggle('hidden', !show);
+    if (show) this.tickDashcamClock();
+  }
+
+  tickDashcamClock(): void {
+    if (this.crtOverlayEl.classList.contains('hidden')) return;
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, '0');
+    const mm = String(now.getMinutes()).padStart(2, '0');
+    const ss = String(now.getSeconds()).padStart(2, '0');
+    this.crtTimeEl.textContent = `CAM 02 · ${hh}:${mm}:${ss}`;
   }
 
   syncSelectedVehicle(info: VehicleSummary | null, mode: CameraMode): void {
     if (!info) {
       this.dashcamVehicleEl.textContent = 'No vehicles active';
+      this.crtTeleEl.textContent = '0 KM/H · 0 MPH · STANDBY';
       this.selectedToastEl.classList.add('hidden');
       return;
     }
-    const html = `<span class="dg-swatch" style="background:${info.color}"></span><strong>${info.name}</strong> #${info.id + 1} · ${Math.round(info.speedKmh)} km/h`;
+    const kmh = Math.round(info.speedKmh);
+    const mph = Math.round(kmh * 0.621371);
+    this.crtTeleEl.textContent = `${String(kmh).padStart(2, '0')} KM/H · ${String(mph).padStart(2, '0')} MPH · ${info.name.toUpperCase()} #${info.id + 1}`;
+    const html = `<span class="dg-swatch" style="background:${info.color}"></span><strong>${info.name}</strong> #${info.id + 1} · ${kmh} km/h`;
     this.dashcamVehicleEl.innerHTML = html;
     if (mode === 'dashcam') {
       this.selectedToastEl.classList.add('hidden');

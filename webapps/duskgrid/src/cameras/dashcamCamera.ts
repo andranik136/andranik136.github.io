@@ -2,7 +2,6 @@ import { PerspectiveCamera, Vector3 } from 'three';
 import { clamp, damp, dampFactor } from '../core/math';
 import { City } from '../generator/city';
 import { Traffic } from '../simulation/traffic';
-import { VehicleKind } from '../simulation/vehicleGeometry';
 
 const _vPos = new Vector3();
 const _vFwd = new Vector3();
@@ -10,19 +9,7 @@ const _right = new Vector3();
 const _up = new Vector3(0, 1, 0);
 const _look = new Vector3();
 
-// Per-archetype hood/roofline dashcam mount factors so wide-angle FOV never clips hood underside or cabin glass.
-const DASHCAM_MOUNT: Record<VehicleKind, { fwd: number; h: number }> = {
-  0: { fwd: 0.34, h: 0.92 }, // Sedan
-  1: { fwd: 0.34, h: 0.92 }, // Taxi
-  2: { fwd: 0.34, h: 0.88 }, // SUV
-  3: { fwd: 0.34, h: 0.88 }, // Pickup
-  4: { fwd: 0.44, h: 0.72 }, // Delivery Van
-  5: { fwd: 0.515, h: 0.62 }, // City Bus
-  6: { fwd: 0.34, h: 0.92 }, // Police Cruiser
-  7: { fwd: 0.34, h: 0.92 }, // Pizza Delivery
-};
-
-/** Wide-angle windshield dashcam POV mounted on a moving vehicle. */
+/** Wide-angle windshield dashcam POV mounted on a moving vehicle (host vehicle hidden). */
 export class DashcamCamera {
   fov = 84;
   private readonly smoothFwd = new Vector3(0, 0, 1);
@@ -37,6 +24,7 @@ export class DashcamCamera {
     if (traffic.selected < 0 || traffic.selected >= traffic.vehicles.length) {
       traffic.selected = traffic.randomVehicle();
     }
+    traffic.hiddenVehicle = traffic.selected;
     if (Math.abs(camera.fov - this.fov) > 0.1) {
       camera.fov = this.fov;
       camera.updateProjectionMatrix();
@@ -61,6 +49,7 @@ export class DashcamCamera {
     const n = traffic.vehicles.length;
     if (n === 0) {
       traffic.selected = -1;
+      traffic.hiddenVehicle = -1;
       return -1;
     }
     if (step === 0 || traffic.selected < 0) {
@@ -68,6 +57,7 @@ export class DashcamCamera {
     } else {
       traffic.selected = (traffic.selected + step + n) % n;
     }
+    traffic.hiddenVehicle = traffic.selected;
     this.glanceYaw = 0;
     this.glancePitch = 0;
     this.initialized = false;
@@ -79,12 +69,12 @@ export class DashcamCamera {
       traffic.selected = traffic.randomVehicle();
       this.initialized = false;
     }
+    traffic.hiddenVehicle = traffic.selected;
     if (traffic.selected < 0 || !traffic.getPose(traffic.selected, _vPos, _vFwd)) {
       return;
     }
 
     const info = traffic.describe(traffic.selected);
-    const mount = info ? DASHCAM_MOUNT[info.kind] : DASHCAM_MOUNT[0];
     const vh = info ? info.height : 1.5;
     const vl = info ? info.length : 4.7;
 
@@ -103,8 +93,8 @@ export class DashcamCamera {
       this.glancePitch = damp(this.glancePitch, 0, 1.5, dt);
     }
 
-    const fwdDist = vl * mount.fwd;
-    const height = vh * mount.h;
+    const fwdDist = vl * 0.22;
+    const height = Math.max(1.22, vh * 0.8);
     camera.position.set(
       _vPos.x + _vFwd.x * fwdDist,
       _vPos.y + height + _vFwd.y * fwdDist,

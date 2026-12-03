@@ -65,6 +65,8 @@ const PAINT = [
 ];
 const VAN_PAINT = ['#eceef0', '#eceef0', '#d6dae0', '#233b60', '#48505a'];
 
+export type TurnKind = 'straight' | 'right' | 'left' | 'uturn';
+
 export interface Vehicle {
   id: number;
   type: VehicleType;
@@ -72,6 +74,11 @@ export interface Vehicle {
   kind: VehicleKind;
   slot: number;
   leg: 'edge' | 'turn';
+  turnKind: TurnKind;
+  nextTurnKind: TurnKind;
+  nextC: number;
+  inDx: number;
+  inDz: number;
   a: number;
   b: number;
   c: number;
@@ -127,12 +134,14 @@ export class Traffic {
   readonly vehicles: Vehicle[] = [];
   readonly signals: SignalSystem;
   selected = -1;
+  hiddenVehicle = -1;
   showMarker = true;
 
   private readonly graph: RoadGraph;
   private readonly rng: RNG;
   private readonly bodies: InstancedMesh[];
   private readonly details: InstancedMesh[];
+  private readonly glasses: InstancedMesh[];
   private readonly wheels: InstancedMesh[];
   private readonly rearDualWheels: (InstancedMesh | null)[];
   private readonly wheelMeta: WheelMeta[] = [];
@@ -184,6 +193,10 @@ export class Traffic {
       new MeshStandardMaterial({ vertexColors: true, roughness: 0.52, metalness: 0.28 }),
       { key: 'veh-trim' },
     );
+    const glassMat = patchCityMaterial(
+      new MeshStandardMaterial({ color: 0xffffff, vertexColors: true, roughness: 0.05, metalness: 0.18 }),
+      { key: 'veh-glass', glass: true },
+    );
     this.headMat = new MeshBasicMaterial({ color: 0xffffff });
     this.tailMat = new MeshBasicMaterial({ color: 0xffffff });
     this.signMat = new MeshBasicMaterial({ color: 0xffb838 });
@@ -195,6 +208,7 @@ export class Traffic {
 
     this.bodies = [];
     this.details = [];
+    this.glasses = [];
     this.wheels = [];
     this.rearDualWheels = [];
     this.heads = [];
@@ -214,6 +228,7 @@ export class Traffic {
       const cap = Math.max(1, counts[k]);
       const body = new InstancedMesh(bundle.body, paintMat, cap);
       const detail = new InstancedMesh(bundle.details, detailMat, cap);
+      const glass = new InstancedMesh(bundle.glass, glassMat, cap);
       const wheelPerVeh = bundle.dualRear ? 2 : 4;
       const wheelMesh = new InstancedMesh(bundle.wheel, detailMat, Math.max(1, counts[k] * wheelPerVeh));
       const head = new InstancedMesh(bundle.headlights, this.headMat, cap);
@@ -224,6 +239,10 @@ export class Traffic {
         m.receiveShadow = true;
         m.frustumCulled = false;
       }
+      glass.count = counts[k];
+      glass.castShadow = false;
+      glass.receiveShadow = true;
+      glass.frustumCulled = false;
       wheelMesh.count = counts[k] * wheelPerVeh;
       wheelMesh.castShadow = true;
       wheelMesh.receiveShadow = true;
@@ -234,10 +253,11 @@ export class Traffic {
       }
       this.bodies.push(body);
       this.details.push(detail);
+      this.glasses.push(glass);
       this.wheels.push(wheelMesh);
       this.heads.push(head);
       this.tails.push(tail);
-      this.group.add(body, detail, wheelMesh, head, tail);
+      this.group.add(body, detail, glass, wheelMesh, head, tail);
 
       if (bundle.dualRear && bundle.wheelDual) {
         const dualMesh = new InstancedMesh(bundle.wheelDual, detailMat, Math.max(1, counts[k] * 2));
@@ -358,6 +378,11 @@ export class Traffic {
         kind: type.mesh,
         slot: kindCounts[type.mesh]++,
         leg: 'edge',
+        turnKind: 'straight',
+        nextTurnKind: 'straight',
+        nextC: 0,
+        inDx: 0,
+        inDz: 0,
         a: 0,
         b: 0,
         c: 0,
@@ -395,6 +420,35 @@ export class Traffic {
 
   /* ---------------------------------------------------------------- legs */
 
+  private pickNextExit(a: number, b: number, excludeNode = -1): { c: number; kind: TurnKind } {
+    const A = this.graph.nodes[a];
+    const B = this.graph.nodes[b];
+    const d1x = Math.sign(B.x - A.x);
+    const d1z = Math.sign(B.z - A.z);
+    let options = B.neighbors.filter((nb) => nb !== a && nb !== excludeNode);
+    if (!options.length) options = B.neighbors.filter((nb) => nb !== a);
+    let c = a;
+    if (options.length) {
+      const weights = options.map((nb) => {
+        const N = this.graph.nodes[nb];
+        const ex = Math.sign(N.x - B.x);
+        const ez = Math.sign(N.z - B.z);
+        if (ex === d1x && ez === d1z) return 0.58;
+        const cross = d1x * ez - d1z * ex; // >0: right turn in this coordinate system
+        return cross > 0 ? 0.24 : 0.18;
+      });
+      c = this.rng.weighted(options, weights);
+    }
+    const C = this.graph.nodes[c];
+    const d2x = Math.sign(C.x - B.x);
+    const d2z = Math.sign(C.z - B.z);
+    let kind: TurnKind;
+    if (d1x === d2x && d1z === d2z) kind = 'straight';
+    else if (d1x === -d2x && d1z === -d2z) kind = 'uturn';
+    else kind = d1x * d2z - d1z * d2x > 0 ? 'right' : 'left';
+    return { c, kind };
+  }
+
   private setEdgeLeg(v: Vehicle, a: number, b: number): void {
     const A = this.graph.nodes[a];
     const B = this.graph.nodes[b];
@@ -402,7 +456,13 @@ export class Traffic {
     const dz = Math.sign(B.z - A.z);
     const rx = -dz;
     const rz = dx;
+    const next = this.pickNextExit(a, b);
     v.leg = 'edge';
+    v.turnKind = 'straight';
+    v.nextC = next.c;
+    v.nextTurnKind = next.kind;
+    v.inDx = dx;
+    v.inDz = dz;
     v.a = a;
     v.b = b;
     v.axis = dx !== 0 ? 'x' : 'z';
@@ -420,20 +480,9 @@ export class Traffic {
     const B = this.graph.nodes[v.b];
     const d1x = Math.sign(B.x - A.x);
     const d1z = Math.sign(B.z - A.z);
-    // Choose the next node: prefer straight, sometimes turn, never U-turn unless forced.
-    const options = B.neighbors.filter((nb) => nb !== v.a);
-    let c = v.a;
-    if (options.length) {
-      const weights = options.map((nb) => {
-        const N = this.graph.nodes[nb];
-        const ex = Math.sign(N.x - B.x);
-        const ez = Math.sign(N.z - B.z);
-        if (ex === d1x && ez === d1z) return 0.58;
-        const cross = d1x * ez - d1z * ex; // >0: right turn in this coordinate system
-        return cross > 0 ? 0.24 : 0.18;
-      });
-      c = this.rng.weighted(options, weights);
-    }
+    const validNext = B.neighbors.includes(v.nextC) && v.nextC !== v.b;
+    const next = validNext ? { c: v.nextC, kind: v.nextTurnKind } : this.pickNextExit(v.a, v.b);
+    const c = next.c;
     const C = this.graph.nodes[c];
     const d2x = Math.sign(C.x - B.x);
     const d2z = Math.sign(C.z - B.z);
@@ -442,6 +491,9 @@ export class Traffic {
     const ex1 = B.x + d2x * JUNCTION_CLEAR - d2z * LANE_OFFSET;
     const ez1 = B.z + d2z * JUNCTION_CLEAR + d2x * LANE_OFFSET;
     v.leg = 'turn';
+    v.inDx = d1x;
+    v.inDz = d1z;
+    v.turnKind = next.kind;
     v.c = c;
     v.p0x = ex0;
     v.p0z = ez0;
@@ -612,6 +664,8 @@ export class Traffic {
   private step(v: Vehicle, idx: number, dt: number, time: number, pedestrians?: Pedestrians): void {
     let target = v.cruise;
     let atRed = false;
+    let yielding = false;
+    let rerouting = false;
 
     // Signals: stop cleanly behind the crosswalk bar on red / late yellow.
     if (v.leg === 'edge') {
@@ -626,11 +680,34 @@ export class Traffic {
         const dist = Math.max(0, remaining - noseOffset);
         target = Math.min(target, Math.sqrt(2 * 6.0 * dist));
         if (remaining < noseOffset + 8) atRed = true;
+      } else if (remaining < noseOffset + 9.0 && v.ghost <= 0) {
+        // Pre-entry "don't block the box" & oncoming left-turn yield while still behind stop bar.
+        const entry = this.checkIntersectionEntry(v, idx, time);
+        if (entry !== 'clear') {
+          const dist = Math.max(0, remaining - noseOffset);
+          target = Math.min(target, dist < 0.35 ? 0 : Math.sqrt(2 * 7.5 * dist));
+          yielding = true;
+          if (entry === 'exitBlocked' && v.speed < 0.3) {
+            rerouting = true;
+            v.stuck += dt;
+            if (v.stuck > 1.6) {
+              const alt = this.pickNextExit(v.a, v.b, v.nextC);
+              v.nextC = alt.c;
+              v.nextTurnKind = alt.kind;
+              v.stuck = 0;
+            }
+          }
+        }
       }
       // slow slightly before turning at the junction
       if (remaining < noseOffset + 10) target = Math.min(target, 7 + Math.max(0, remaining - noseOffset) * 0.4);
     } else {
-      target = Math.min(target, v.p1x === (v.p0x + v.p2x) / 2 ? v.cruise : 6.5);
+      target = Math.min(target, v.turnKind === 'straight' ? v.cruise : 6.5);
+      // Emergency left/U-turn oncoming safety check only at early box entry (never stop mid-box for exit congestion).
+      if (v.t < 0.14 && v.ghost <= 0 && this.mustYieldTurn(v, idx, time)) {
+        const yieldDist = Math.max(0, (0.14 - v.t) * v.len);
+        target = v.t >= 0.12 ? 0 : Math.min(target, Math.sqrt(2 * 7.5 * yieldDist));
+      }
     }
 
     // Pedestrian yielding: brake smoothly for pedestrians actually ahead in this lane.
@@ -665,14 +742,18 @@ export class Traffic {
     }
     v.braking = target < v.speed - 0.2 || v.speed < 0.4;
 
-    if (v.speed < 0.05 && !atRed) {
-      v.stuck += dt;
-      if (v.stuck > 8.0) {
-        v.ghost = 1.2;
+    if (!rerouting) {
+      const stalledInTurn = v.leg === 'turn' && v.speed < 0.1;
+      const stalledOnEdge = v.leg === 'edge' && v.speed < 0.08 && !atRed && !yielding;
+      if (stalledInTurn || stalledOnEdge) {
+        v.stuck += dt;
+        if (v.stuck > 2.8 + (idx % 5) * 0.35) {
+          v.ghost = 3.0;
+          v.stuck = 0;
+        }
+      } else {
         v.stuck = 0;
       }
-    } else {
-      v.stuck = 0;
     }
 
     const prevYaw = v.yaw;
@@ -693,6 +774,98 @@ export class Traffic {
     v.steerAngle += (targetSteer - v.steerAngle) * Math.min(1, 10 * dt);
   }
 
+  /** Pre-entry check behind the stop bar: prevents box spillback and yields left/U-turns to oncoming traffic. */
+  private checkIntersectionEntry(v: Vehicle, idx: number, time: number): 'clear' | 'exitBlocked' | 'yield' {
+    const vs = this.vehicles;
+    const B = this.graph.nodes[v.b];
+    const d = this.gridDim;
+    const bccx = Math.floor((B.x - this.gridMin) / CELL);
+    const bccz = Math.floor((B.z - this.gridMin) / CELL);
+    const isLeftOrU = v.nextTurnKind === 'left' || v.nextTurnKind === 'uturn';
+    let shouldYield = false;
+
+    for (let oz = -2; oz <= 2; oz++) {
+      const cz = bccz + oz;
+      if (cz < 0 || cz >= d) continue;
+      for (let ox = -2; ox <= 2; ox++) {
+        const cx = bccx + ox;
+        if (cx < 0 || cx >= d) continue;
+        for (let j = this.cellHead[cz * d + cx]; j !== -1; j = this.cellNext[j]) {
+          if (j === idx) continue;
+          const o = vs[j];
+          const inDot = o.inDx * v.inDx + o.inDz * v.inDz;
+
+          // 1. "Don't Block the Box": if the downstream exit lane is backed up near its mouth, hold outside.
+          if (
+            (o.leg === 'edge' && o.a === v.b && o.b === v.nextC && o.t * o.len < v.type.l + 5.0 && o.speed < 2.5) ||
+            (o.leg === 'turn' && o.b === v.b && o.c === v.nextC && o.t > 0.3 && o.speed < 2.2)
+          ) {
+            return 'exitBlocked';
+          }
+
+          // 2. Yield to cross-street vehicles clearing the box or another vehicle already merging into our exit.
+          if (o.leg === 'turn' && o.b === v.b) {
+            if (Math.abs(inDot) < 0.5 && o.t > 0.05 && o.t < 0.9) shouldYield = true;
+            if (o.c === v.nextC && o.a !== v.a && o.t > 0.08 && o.t < 0.92) shouldYield = true;
+          }
+
+          // 3. Left / U-turns yield to oncoming straight & right-turning traffic (never mutually stall opposite lefts).
+          if (isLeftOrU && o.b === v.b && inDot < -0.5) {
+            if (o.leg === 'turn') {
+              if ((o.turnKind === 'straight' || o.turnKind === 'right') && o.t < 0.88) shouldYield = true;
+              if ((o.turnKind === 'left' || o.turnKind === 'uturn') && o.t > 0.12 && o.t < 0.85) shouldYield = true;
+            } else if (o.nextTurnKind === 'straight' || o.nextTurnKind === 'right') {
+              const oRem = (1 - o.t) * o.len;
+              const oSig = this.signals.state(o.b, o.axis, time);
+              const oWillEnter =
+                oSig === 'green' ||
+                (oSig === 'yellow' && (oRem < 6.0 || o.speed > 5.0)) ||
+                (oSig === 'red' && oRem < 1.5 && o.speed > 3.5);
+              const ttc = oRem / Math.max(o.speed, 4.5);
+              if (oWillEnter && (oRem < 24 || ttc < 3.4)) shouldYield = true;
+            }
+          }
+        }
+      }
+    }
+    return shouldYield ? 'yield' : 'clear';
+  }
+
+  /** Lightweight oncoming safety check right at early left/U-turn entry (t < 0.14). */
+  private mustYieldTurn(v: Vehicle, idx: number, time: number): boolean {
+    if (v.turnKind !== 'left' && v.turnKind !== 'uturn') return false;
+    const vs = this.vehicles;
+    const B = this.graph.nodes[v.b];
+    const d = this.gridDim;
+    const bccx = Math.floor((B.x - this.gridMin) / CELL);
+    const bccz = Math.floor((B.z - this.gridMin) / CELL);
+
+    for (let oz = -2; oz <= 2; oz++) {
+      const cz = bccz + oz;
+      if (cz < 0 || cz >= d) continue;
+      for (let ox = -2; ox <= 2; ox++) {
+        const cx = bccx + ox;
+        if (cx < 0 || cx >= d) continue;
+        for (let j = this.cellHead[cz * d + cx]; j !== -1; j = this.cellNext[j]) {
+          if (j === idx) continue;
+          const o = vs[j];
+          const inDot = o.inDx * v.inDx + o.inDz * v.inDz;
+          if (o.b !== v.b || inDot >= -0.5) continue;
+          if (o.leg === 'turn') {
+            if ((o.turnKind === 'straight' || o.turnKind === 'right') && o.t < 0.86) return true;
+          } else if (o.nextTurnKind === 'straight' || o.nextTurnKind === 'right') {
+            const oRem = (1 - o.t) * o.len;
+            const oSig = this.signals.state(o.b, o.axis, time);
+            const oWillEnter = oSig === 'green' || (oSig === 'yellow' && (oRem < 6.0 || o.speed > 5.0));
+            const ttc = oRem / Math.max(o.speed, 4.5);
+            if (oWillEnter && (oRem < 22 || ttc < 3.2)) return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
   private leaderGap(v: Vehicle, idx: number): { sameGap: number; crossGap: number } {
     const vs = this.vehicles;
     const qx = v.x + v.fx * 8;
@@ -700,6 +873,7 @@ export class Traffic {
     const d = this.gridDim;
     const ccx = Math.floor((qx - this.gridMin) / CELL);
     const ccz = Math.floor((qz - this.gridMin) / CELL);
+    const vIsStraightOrRight = v.leg === 'edge' || v.turnKind === 'straight' || v.turnKind === 'right';
     let sameGap = Infinity;
     let crossGap = Infinity;
     for (let oz = -1; oz <= 1; oz++) {
@@ -724,6 +898,18 @@ export class Traffic {
           } else {
             // Opposite straight lanes never collide; stationary cross-street red-light queues don't block.
             if (v.leg === 'edge' && o.leg === 'edge' && (dot < -0.75 || o.speed < 0.5)) continue;
+            const inDot = o.inDx * v.inDx + o.inDz * v.inDz;
+            // Straight & right-turning traffic never yields to an oncoming staged left/U-turner waiting before the lane.
+            if (
+              vIsStraightOrRight &&
+              o.leg === 'turn' &&
+              (o.turnKind === 'left' || o.turnKind === 'uturn') &&
+              o.t < 0.24 &&
+              o.b === v.b &&
+              inDot < -0.5
+            ) {
+              continue;
+            }
             const absDot = Math.abs(dot);
             const absCross = Math.abs(-o.fx * v.fz + o.fz * v.fx);
             const oHalfAlong = absDot * (o.type.l * 0.5) + absCross * (o.type.w * 0.5);
@@ -736,8 +922,16 @@ export class Traffic {
             const oBlocking =
               (o.speed > 0.35 && oAlong >= -o.type.l * 0.5 - 0.3 && oAlong < o.type.l * 0.5 + 1.2) ||
               (Math.abs(oAlong) < o.type.l * 0.5 + 0.3 && oLat < o.type.w * 0.5 + 0.35);
+            const oLeftMustYield =
+              v.leg === 'turn' &&
+              o.leg === 'turn' &&
+              v.b === o.b &&
+              inDot < -0.5 &&
+              (v.turnKind === 'left' || v.turnKind === 'uturn') &&
+              (o.turnKind === 'straight' || o.turnKind === 'right');
             const oHasPriority =
               oBlocking ||
+              oLeftMustYield ||
               (o.leg === 'turn' && v.leg === 'edge') ||
               (o.leg === 'turn' &&
                 v.leg === 'turn' &&
@@ -759,8 +953,8 @@ export class Traffic {
     this.headMat.color.setRGB(1, 0.94, 0.82).multiplyScalar(0.35 + lights * 1.45);
     this.tailMat.color.setScalar(0.55 + lights * 0.45);
     this.signMat.color.setRGB(1.0, 0.72, 0.22).multiplyScalar(0.45 + atmo.night * 1.35);
-    this.beamMat.color.setRGB(1, 0.9, 0.72).multiplyScalar(Math.max(0, lights - 0.4) * 0.22);
-    this.beams.visible = lights > 0.45;
+    this.beamMat.color.setRGB(1.0, 0.93, 0.78).multiplyScalar(Math.max(0, lights - 0.35) * 0.36);
+    this.beams.visible = lights > 0.38;
 
     // Alternating red/blue police emergency double-strobe
     const strobePhase = (simTime * 3.8) % 1;
@@ -777,11 +971,14 @@ export class Traffic {
       const v = this.vehicles[i];
       _e.set(v.pitch, v.yaw, 0, 'YXZ');
       _q.setFromEuler(_e);
+      const hidden = i === this.hiddenVehicle;
       _p.set(v.x, v.y, v.z);
-      _s.set(1, 1, 1);
+      if (hidden) _s.set(0, 0, 0);
+      else _s.set(1, 1, 1);
       _m.compose(_p, _q, _s);
       this.bodies[v.kind].setMatrixAt(v.slot, _m);
       this.details[v.kind].setMatrixAt(v.slot, _m);
+      this.glasses[v.kind].setMatrixAt(v.slot, _m);
       this.heads[v.kind].setMatrixAt(v.slot, _m);
       this.tails[v.kind].setMatrixAt(v.slot, _m);
       this.tails[v.kind].setColorAt(v.slot, v.braking ? this.brakeOn : this.brakeOff);
@@ -816,12 +1013,16 @@ export class Traffic {
       }
 
       if (this.beams.visible) {
-        const reach = v.type.l / 2 + 5.5;
+        const beamL = 22.0;
+        const beamW = v.type.w * 4.6;
+        const reach = v.type.l * 0.5 + 9.2;
         const bx = v.x + v.fx * reach;
         const bz = v.z + v.fz * reach;
         surfaceQuaternion(terrain, bx, bz, v.yaw, _q);
-        _p.set(bx, terrain.height(bx, bz) + 0.08, bz);
-        _s.set(v.type.w * 2.2, 1, 11);
+        const hMid = terrain.height(bx, bz);
+        const hEnds = (terrain.height(v.x, v.z) + terrain.height(v.x + v.fx * 18, v.z + v.fz * 18)) * 0.5;
+        _p.set(bx, Math.max(hMid, hEnds) + 0.10, bz);
+        _s.set(beamW, 1, beamL);
         _m.compose(_p, _q, _s);
         this.beams.setMatrixAt(i, _m);
       }
@@ -830,6 +1031,7 @@ export class Traffic {
       if (this.bodies[k].count === 0) continue;
       this.bodies[k].instanceMatrix.needsUpdate = true;
       this.details[k].instanceMatrix.needsUpdate = true;
+      this.glasses[k].instanceMatrix.needsUpdate = true;
       this.wheels[k].instanceMatrix.needsUpdate = true;
       const dualMesh = this.rearDualWheels[k];
       if (dualMesh) dualMesh.instanceMatrix.needsUpdate = true;
@@ -845,7 +1047,7 @@ export class Traffic {
     }
     if (this.beams.count > 0) this.beams.instanceMatrix.needsUpdate = true;
 
-    if (this.showMarker && this.selected >= 0 && this.selected < this.vehicles.length) {
+    if (this.showMarker && this.selected >= 0 && this.selected !== this.hiddenVehicle && this.selected < this.vehicles.length) {
       const v = this.vehicles[this.selected];
       this.marker.visible = true;
       this.marker.position.set(v.x, v.y + 0.09, v.z);
