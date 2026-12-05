@@ -21,7 +21,7 @@ import {
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { BIKE_LANE_OFFSET, CURB_HEIGHT, JUNCTION_CLEAR, PARKING_OFFSET } from '../config';
 import { RNG } from '../core/rng';
-import { createVehicleBundles, VehicleKind } from '../simulation/vehicleGeometry';
+import { createVehicleBundles, getVehicleTextures, VehicleKind } from '../simulation/vehicleGeometry';
 import { DrapeBuilder, mergeColored, surfaceQuaternion } from './geometry';
 import { CityLayout } from './layout';
 import { TerrainField } from './terrain';
@@ -859,79 +859,82 @@ export function buildParkedCars(layout: CityLayout, terrain: TerrainField, rng: 
   }
 
   const allBundles = createVehicleBundles();
-  const paintMat = patchCityMaterial(
-    new MeshStandardMaterial({ vertexColors: true, roughness: 0.24, metalness: 0.55 }),
-    { key: 'veh-paint' },
-  );
-  const detailMat = patchCityMaterial(
-    new MeshStandardMaterial({ vertexColors: true, roughness: 0.52, metalness: 0.28 }),
-    { key: 'veh-trim' },
-  );
-  const glassMat = patchCityMaterial(
-    new MeshStandardMaterial({ color: 0xffffff, vertexColors: true, roughness: 0.05, metalness: 0.18 }),
-    { key: 'veh-glass', glass: true },
+  const vehTex = getVehicleTextures();
+  const wheelMat = patchCityMaterial(
+    new MeshStandardMaterial({ map: vehTex.wheel, roughness: 0.62, metalness: 0.28 }),
+    { key: 'veh-wheel' },
   );
 
   const bodies: InstancedMesh[] = [];
-  const details: InstancedMesh[] = [];
-  const glasses: InstancedMesh[] = [];
+  const wheels: InstancedMesh[] = [];
   const slots = [0, 0, 0, 0];
 
   PARKED_KINDS.forEach((kind, kIdx) => {
     const bundle = allBundles[kind];
     const cap = Math.max(1, counts[kIdx]);
-    const body = new InstancedMesh(bundle.body, paintMat, cap);
-    const detail = new InstancedMesh(bundle.details, detailMat, cap);
-    const glass = new InstancedMesh(bundle.glass, glassMat, cap);
-    body.count = detail.count = glass.count = counts[kIdx];
-    for (const m of [body, detail]) {
+    const bodyMat = patchCityMaterial(
+      new MeshStandardMaterial({ color: 0xffffff, roughness: 0.28, metalness: 0.42 }),
+      { key: `veh-wrap-${kind}`, vehicleWrap: vehTex.wraps[kind] },
+    );
+    const body = new InstancedMesh(bundle.body, bodyMat, cap);
+    const wheelMesh = new InstancedMesh(bundle.wheel, wheelMat, Math.max(1, counts[kIdx] * 4));
+    body.count = counts[kIdx];
+    wheelMesh.count = counts[kIdx] * 4;
+    for (const m of [body, wheelMesh]) {
       m.castShadow = true;
       m.receiveShadow = true;
       m.frustumCulled = false;
     }
-    glass.castShadow = false;
-    glass.receiveShadow = true;
-    glass.frustumCulled = false;
     bodies.push(body);
-    details.push(detail);
-    glasses.push(glass);
-    group.add(body, detail, glass);
+    wheels.push(wheelMesh);
+    group.add(body, wheelMesh);
   });
 
-  // Dispose unused headlight/taillight/sign geometries from bundles not attached to meshes
+  // Dispose unused geometries from bundles not attached to parked meshes
   allBundles.forEach((bundle, idx) => {
     if (!PARKED_KINDS.includes(idx as VehicleKind)) {
       bundle.body.dispose();
-      bundle.details.dispose();
-      bundle.glass.dispose();
+      bundle.wheel.dispose();
     }
     bundle.headlights.dispose();
     bundle.taillights.dispose();
     bundle.sign?.dispose();
     bundle.lightbarRed?.dispose();
     bundle.lightbarBlue?.dispose();
-    bundle.wheel.dispose();
     bundle.wheelDual?.dispose();
   });
 
+  const wLocal = new Matrix4();
+  const wWorld = new Matrix4();
+  const wPos = new Vector3();
+  const wQuat = new Quaternion();
+  const wScale = new Vector3(1, 1, 1);
+
   for (const p of placements) {
     const slot = slots[p.kindIdx]++;
+    const bundle = allBundles[PARKED_KINDS[p.kindIdx]];
     _e.set(p.pitch, p.yaw, 0, 'YXZ');
     _q.setFromEuler(_e);
     _p.set(p.x, p.y, p.z);
     _m.compose(_p, _q, _s.set(1, 1, 1));
     bodies[p.kindIdx].setMatrixAt(slot, _m);
     bodies[p.kindIdx].setColorAt(slot, p.color);
-    details[p.kindIdx].setMatrixAt(slot, _m);
-    glasses[p.kindIdx].setMatrixAt(slot, _m);
+
+    let wi = slot * 4;
+    for (const az of bundle.axleZs) {
+      for (const side of [-1, 1]) {
+        wLocal.compose(wPos.set(side * bundle.halfTrack, bundle.wheelRadius, az), wQuat, wScale);
+        wWorld.multiplyMatrices(_m, wLocal);
+        wheels[p.kindIdx].setMatrixAt(wi++, wWorld);
+      }
+    }
   }
 
   for (let k = 0; k < PARKED_KINDS.length; k++) {
     if (counts[k] === 0) continue;
     bodies[k].instanceMatrix.needsUpdate = true;
     if (bodies[k].instanceColor) bodies[k].instanceColor!.needsUpdate = true;
-    details[k].instanceMatrix.needsUpdate = true;
-    glasses[k].instanceMatrix.needsUpdate = true;
+    wheels[k].instanceMatrix.needsUpdate = true;
   }
 
   return group;

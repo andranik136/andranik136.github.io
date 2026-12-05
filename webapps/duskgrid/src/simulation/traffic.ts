@@ -15,6 +15,7 @@ import {
   Vector3,
 } from 'three';
 import { JUNCTION_CLEAR, LANE_OFFSET } from '../config';
+import { CullVolume, ZERO_MATRIX } from '../core/culling';
 import { RNG } from '../core/rng';
 import { City } from '../generator/city';
 import { patchCityMaterial } from '../generator/cityMaterials';
@@ -25,6 +26,7 @@ import type { Pedestrians } from './pedestrians';
 import {
   createBeamTexture,
   createVehicleBundles,
+  getVehicleTextures,
   VehicleKind,
 } from './vehicleGeometry';
 
@@ -140,8 +142,6 @@ export class Traffic {
   private readonly graph: RoadGraph;
   private readonly rng: RNG;
   private readonly bodies: InstancedMesh[];
-  private readonly details: InstancedMesh[];
-  private readonly glasses: InstancedMesh[];
   private readonly wheels: InstancedMesh[];
   private readonly rearDualWheels: (InstancedMesh | null)[];
   private readonly wheelMeta: WheelMeta[] = [];
@@ -183,19 +183,12 @@ export class Traffic {
         : Math.min(900, Math.round(density * dirEdges * Math.max(0.6, segLen / 30)));
     this.spawn(count, segLen);
 
-    // Instanced meshes split into painted exterior vs. glass/trim + separate spinning wheels + exact-fit lights.
-    const bundles = createVehicleBundles(false);
-    const paintMat = patchCityMaterial(
-      new MeshStandardMaterial({ vertexColors: true, roughness: 0.24, metalness: 0.55 }),
-      { key: 'veh-paint' },
-    );
-    const detailMat = patchCityMaterial(
-      new MeshStandardMaterial({ vertexColors: true, roughness: 0.52, metalness: 0.28 }),
-      { key: 'veh-trim' },
-    );
-    const glassMat = patchCityMaterial(
-      new MeshStandardMaterial({ color: 0xffffff, vertexColors: true, roughness: 0.05, metalness: 0.18 }),
-      { key: 'veh-glass', glass: true },
+    // Simplified GTA 3-style UV-wrapped single body mesh + separate rotating UV-mapped wheels + emissive light overlays.
+    const bundles = createVehicleBundles();
+    const vehTex = getVehicleTextures();
+    const wheelMat = patchCityMaterial(
+      new MeshStandardMaterial({ map: vehTex.wheel, roughness: 0.62, metalness: 0.28 }),
+      { key: 'veh-wheel' },
     );
     this.headMat = new MeshBasicMaterial({ color: 0xffffff });
     this.tailMat = new MeshBasicMaterial({ color: 0xffffff });
@@ -207,8 +200,6 @@ export class Traffic {
     for (const v of this.vehicles) counts[v.kind]++;
 
     this.bodies = [];
-    this.details = [];
-    this.glasses = [];
     this.wheels = [];
     this.rearDualWheels = [];
     this.heads = [];
@@ -226,23 +217,19 @@ export class Traffic {
       });
 
       const cap = Math.max(1, counts[k]);
-      const body = new InstancedMesh(bundle.body, paintMat, cap);
-      const detail = new InstancedMesh(bundle.details, detailMat, cap);
-      const glass = new InstancedMesh(bundle.glass, glassMat, cap);
+      const bodyMat = patchCityMaterial(
+        new MeshStandardMaterial({ color: 0xffffff, roughness: 0.28, metalness: 0.42 }),
+        { key: `veh-wrap-${k}`, vehicleWrap: vehTex.wraps[k] },
+      );
+      const body = new InstancedMesh(bundle.body, bodyMat, cap);
       const wheelPerVeh = bundle.dualRear ? 2 : 4;
-      const wheelMesh = new InstancedMesh(bundle.wheel, detailMat, Math.max(1, counts[k] * wheelPerVeh));
+      const wheelMesh = new InstancedMesh(bundle.wheel, wheelMat, Math.max(1, counts[k] * wheelPerVeh));
       const head = new InstancedMesh(bundle.headlights, this.headMat, cap);
       const tail = new InstancedMesh(bundle.taillights, this.tailMat, cap);
-      for (const m of [body, detail]) {
-        m.count = counts[k];
-        m.castShadow = true;
-        m.receiveShadow = true;
-        m.frustumCulled = false;
-      }
-      glass.count = counts[k];
-      glass.castShadow = false;
-      glass.receiveShadow = true;
-      glass.frustumCulled = false;
+      body.count = counts[k];
+      body.castShadow = true;
+      body.receiveShadow = true;
+      body.frustumCulled = false;
       wheelMesh.count = counts[k] * wheelPerVeh;
       wheelMesh.castShadow = true;
       wheelMesh.receiveShadow = true;
@@ -252,15 +239,13 @@ export class Traffic {
         m.frustumCulled = false;
       }
       this.bodies.push(body);
-      this.details.push(detail);
-      this.glasses.push(glass);
       this.wheels.push(wheelMesh);
       this.heads.push(head);
       this.tails.push(tail);
-      this.group.add(body, detail, glass, wheelMesh, head, tail);
+      this.group.add(body, wheelMesh, head, tail);
 
       if (bundle.dualRear && bundle.wheelDual) {
-        const dualMesh = new InstancedMesh(bundle.wheelDual, detailMat, Math.max(1, counts[k] * 2));
+        const dualMesh = new InstancedMesh(bundle.wheelDual, wheelMat, Math.max(1, counts[k] * 2));
         dualMesh.count = counts[k] * 2;
         dualMesh.castShadow = true;
         dualMesh.receiveShadow = true;
@@ -552,14 +537,21 @@ export class Traffic {
 
   /* -------------------------------------------------------------- update */
 
-  update(dt: number, time: number, atmo: AtmosphereState, pedestrians?: Pedestrians): void {
+  setAmbientMode(enabled: boolean): void {
+    for (const w of this.wheels) w.castShadow = !enabled;
+    for (const dw of this.rearDualWheels) {
+      if (dw) dw.castShadow = !enabled;
+    }
+  }
+
+  update(dt: number, time: number, atmo: AtmosphereState, pedestrians?: Pedestrians, cull?: CullVolume): void {
     const vs = this.vehicles;
     if (dt > 0) {
       this.buildHash();
       for (let i = 0; i < vs.length; i++) this.step(vs[i], i, dt, time, pedestrians);
     }
     this.signals.updateVisuals(this.city.signals, time, dt > 0 ? dt : 0.05);
-    this.writeInstances(atmo, time);
+    this.writeInstances(atmo, time, cull);
   }
 
   hasVehicleNear(x: number, z: number, radius: number): boolean {
@@ -948,7 +940,7 @@ export class Traffic {
 
   /* ----------------------------------------------------------- rendering */
 
-  private writeInstances(atmo: AtmosphereState, simTime = 0): void {
+  private writeInstances(atmo: AtmosphereState, simTime = 0, cull?: CullVolume): void {
     const lights = atmo.headlights;
     this.headMat.color.setRGB(1, 0.94, 0.82).multiplyScalar(0.35 + lights * 1.45);
     this.tailMat.color.setScalar(0.55 + lights * 0.45);
@@ -967,18 +959,42 @@ export class Traffic {
 
     const terrain = this.city.terrain;
 
+    const maxDistSq = 240 * 240;
+
     for (let i = 0; i < this.vehicles.length; i++) {
       const v = this.vehicles[i];
+      const hidden = i === this.hiddenVehicle;
+      const culled = !hidden && cull !== undefined && !cull.isVisible(v.x, v.y + 1.2, v.z, 9.0, maxDistSq);
+      if (hidden || culled) {
+        this.bodies[v.kind].setMatrixAt(v.slot, ZERO_MATRIX);
+        this.heads[v.kind].setMatrixAt(v.slot, ZERO_MATRIX);
+        this.tails[v.kind].setMatrixAt(v.slot, ZERO_MATRIX);
+        const signMesh = this.signs[v.kind];
+        if (signMesh) signMesh.setMatrixAt(v.slot, ZERO_MATRIX);
+        const redBar = this.lightbarReds[v.kind];
+        if (redBar) redBar.setMatrixAt(v.slot, ZERO_MATRIX);
+        const blueBar = this.lightbarBlues[v.kind];
+        if (blueBar) blueBar.setMatrixAt(v.slot, ZERO_MATRIX);
+        const wm = this.wheelMeta[v.kind];
+        const wheelMesh = this.wheels[v.kind];
+        const dualMesh = this.rearDualWheels[v.kind];
+        const singleCount = wm.dualRear ? 2 : 4;
+        const singleBase = v.slot * singleCount;
+        for (let wi = 0; wi < singleCount; wi++) wheelMesh.setMatrixAt(singleBase + wi, ZERO_MATRIX);
+        if (dualMesh) {
+          dualMesh.setMatrixAt(v.slot * 2, ZERO_MATRIX);
+          dualMesh.setMatrixAt(v.slot * 2 + 1, ZERO_MATRIX);
+        }
+        if (this.beams.visible) this.beams.setMatrixAt(i, ZERO_MATRIX);
+        continue;
+      }
+
       _e.set(v.pitch, v.yaw, 0, 'YXZ');
       _q.setFromEuler(_e);
-      const hidden = i === this.hiddenVehicle;
       _p.set(v.x, v.y, v.z);
-      if (hidden) _s.set(0, 0, 0);
-      else _s.set(1, 1, 1);
+      _s.set(1, 1, 1);
       _m.compose(_p, _q, _s);
       this.bodies[v.kind].setMatrixAt(v.slot, _m);
-      this.details[v.kind].setMatrixAt(v.slot, _m);
-      this.glasses[v.kind].setMatrixAt(v.slot, _m);
       this.heads[v.kind].setMatrixAt(v.slot, _m);
       this.tails[v.kind].setMatrixAt(v.slot, _m);
       this.tails[v.kind].setColorAt(v.slot, v.braking ? this.brakeOn : this.brakeOff);
@@ -1030,8 +1046,6 @@ export class Traffic {
     for (let k = 0; k < this.bodies.length; k++) {
       if (this.bodies[k].count === 0) continue;
       this.bodies[k].instanceMatrix.needsUpdate = true;
-      this.details[k].instanceMatrix.needsUpdate = true;
-      this.glasses[k].instanceMatrix.needsUpdate = true;
       this.wheels[k].instanceMatrix.needsUpdate = true;
       const dualMesh = this.rearDualWheels[k];
       if (dualMesh) dualMesh.instanceMatrix.needsUpdate = true;
@@ -1063,7 +1077,7 @@ export class Traffic {
   pick(raycaster: Raycaster): number {
     let best = -1;
     let bestDist = Infinity;
-    for (const meshes of [this.bodies, this.details]) {
+    for (const meshes of [this.bodies]) {
       meshes.forEach((mesh, kind) => {
         if (mesh.count === 0) return;
         mesh.computeBoundingSphere();
@@ -1108,14 +1122,12 @@ export class Traffic {
   }
 
   dispose(): void {
+    this.beamMat.map?.dispose();
     this.group.traverse((o) => {
       const mesh = o as Mesh;
       if (mesh.geometry) mesh.geometry.dispose();
       const mat = mesh.material as MeshBasicMaterial | undefined;
-      if (mat) {
-        mat.map?.dispose();
-        mat.dispose();
-      }
+      if (mat) mat.dispose();
       if ((o as InstancedMesh).isInstancedMesh) (o as InstancedMesh).dispose();
     });
   }

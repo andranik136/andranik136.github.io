@@ -11,6 +11,7 @@ import {
   Quaternion,
   Vector3,
 } from 'three';
+import { CullVolume, ZERO_MATRIX } from '../core/culling';
 import { damp, lerp } from '../core/math';
 import { RNG } from '../core/rng';
 import { City } from '../generator/city';
@@ -485,7 +486,20 @@ export class Pedestrians {
     return best;
   }
 
-  update(dt: number, rain = 0, signals?: SignalSystem, simTime = 0, traffic?: Traffic): void {
+  setAmbientMode(enabled: boolean): void {
+    const cast = !enabled;
+    for (const m of this.torsos) m.castShadow = cast;
+    for (const m of this.hairs) m.castShadow = cast;
+    this.legs.castShadow = cast;
+    this.arms.castShadow = cast;
+    this.heads.castShadow = cast;
+    this.backpacks.castShadow = cast;
+    this.briefcases.castShadow = cast;
+    this.scarves.castShadow = cast;
+    this.umbrellas.castShadow = cast;
+  }
+
+  update(dt: number, rain = 0, signals?: SignalSystem, simTime = 0, traffic?: Traffic, cull?: CullVolume): void {
     if (this.count === 0) return;
 
     const targetUmbrella = rain > 0.15 ? 1 : 0;
@@ -535,17 +549,33 @@ export class Pedestrians {
       this.rebuildRoadHash();
     }
 
-    this.writeInstances(dt);
+    this.writeInstances(dt, cull);
   }
 
-  private writeInstances(dt = 0): void {
+  private writeInstances(dt = 0, cull?: CullVolume): void {
     const showUmbrella = this.umbrellas.visible;
     const uScale = this.umbrellaOpen;
+    const maxDistSq = 110 * 110;
 
     for (let i = 0; i < this.agents.length; i++) {
       const a = this.agents[i];
       const x = a.x;
       const z = a.z;
+
+      if (cull && !cull.isVisible(x, a.smoothY + 0.9, z, 3.5, maxDistSq)) {
+        this.torsos[a.outfit].setMatrixAt(a.outfitSlot, ZERO_MATRIX);
+        this.heads.setMatrixAt(i, ZERO_MATRIX);
+        this.hairs[a.hair].setMatrixAt(a.hairSlot, ZERO_MATRIX);
+        if (a.backpackSlot >= 0) this.backpacks.setMatrixAt(a.backpackSlot, ZERO_MATRIX);
+        if (a.scarfSlot >= 0) this.scarves.setMatrixAt(a.scarfSlot, ZERO_MATRIX);
+        this.legs.setMatrixAt(i * 2, ZERO_MATRIX);
+        this.legs.setMatrixAt(i * 2 + 1, ZERO_MATRIX);
+        this.arms.setMatrixAt(i * 2, ZERO_MATRIX);
+        this.arms.setMatrixAt(i * 2 + 1, ZERO_MATRIX);
+        if (a.briefcaseSlot >= 0) this.briefcases.setMatrixAt(a.briefcaseSlot, ZERO_MATRIX);
+        if (showUmbrella && a.umbrellaSlot >= 0) this.umbrellas.setMatrixAt(a.umbrellaSlot, ZERO_MATRIX);
+        continue;
+      }
 
       const groundY = this.city.groundHeight(x, z);
       a.smoothY = dt > 0 ? damp(a.smoothY, groundY, 16, dt) : groundY;

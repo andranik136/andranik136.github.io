@@ -18,6 +18,7 @@ import {
 } from './config';
 import { BenchmarkRunner } from './benchmark';
 import { AmbientAudio } from './audio/ambientAudio';
+import { CullVolume } from './core/culling';
 import { randomSeedString } from './core/rng';
 import { CameraManager } from './cameras/cameraManager';
 import { City } from './generator/city';
@@ -41,6 +42,7 @@ export class DuskGridApp {
   private readonly raycaster = new Raycaster();
   private readonly benchmark = new BenchmarkRunner();
   private readonly ambientAudio = new AmbientAudio();
+  private readonly cullVolume = new CullVolume();
 
   private citySettings: CitySettings = { ...DEFAULT_CITY };
   private simSettings: SimSettings = { ...DEFAULT_SIM };
@@ -86,6 +88,9 @@ export class DuskGridApp {
     this.traffic = new Traffic(this.city, this.simSettings.trafficDensity, this.citySettings.seed);
     this.pedestrians = new Pedestrians(this.city, this.simSettings.pedestrianDensity, this.citySettings.seed);
     this.bicyclists = new Bicyclists(this.city, this.simSettings.trafficDensity, this.citySettings.seed);
+    this.traffic.setAmbientMode(this.renderSettings.ambientMode);
+    this.pedestrians.setAmbientMode(this.renderSettings.ambientMode);
+    this.bicyclists.setAmbientMode(this.renderSettings.ambientMode);
     this.skyLife = new SkyLife(this.city, this.citySettings.seed);
     this.scene.add(this.city.group, this.traffic.group, this.pedestrians.group, this.bicyclists.group, this.skyLife.group);
     this.atmosphere.setShadowExtent(this.computeShadowExtent());
@@ -182,6 +187,8 @@ export class DuskGridApp {
     this.postfx.setSize(window.innerWidth, window.innerHeight, this.renderSettings.pixelRatio);
     this.postfx.setBloom(this.renderSettings.bloom, this.atmosphere.mood.bloom);
     this.postfx.setCRT(this.renderSettings.crt);
+    this.postfx.setMotionBlur(this.renderSettings.motionBlur);
+    this.applyAmbientMode(this.renderSettings.ambientMode);
     this.hud.syncCrtOverlay(this.renderSettings.crt, this.cameras.mode);
     this.ambientAudio.setEnabled(this.simSettings.audioEnabled);
     this.ambientAudio.setVolume(this.simSettings.audioVolume);
@@ -196,7 +203,36 @@ export class DuskGridApp {
   }
 
   private computeShadowExtent(): number {
-    return Math.min(260, Math.max(120, this.city.layout.edge * 0.45));
+    const base = Math.min(260, Math.max(120, this.city.layout.edge * 0.45));
+    return this.renderSettings.ambientMode ? Math.min(110, base * 0.55) : base;
+  }
+
+  private effectivePixelRatio(): number {
+    return this.renderSettings.ambientMode
+      ? Math.min(this.renderSettings.pixelRatio, 1.0)
+      : this.renderSettings.pixelRatio;
+  }
+
+  private applyAmbientMode(enabled: boolean): void {
+    // Tighten draw distance (sky dome scales to stay inside far plane) & boost smooth fog
+    const targetFar = enabled ? 900 : 4500;
+    if (this.cameras.camera.far !== targetFar) {
+      this.cameras.camera.far = targetFar;
+      this.cameras.camera.updateProjectionMatrix();
+    }
+    this.atmosphere.setAmbientMode(enabled);
+    this.atmosphere.setShadowExtent(this.computeShadowExtent());
+    this.traffic.setAmbientMode(enabled);
+    this.pedestrians.setAmbientMode(enabled);
+    this.bicyclists.setAmbientMode(enabled);
+    // Cap pixel ratio to 1.0x in Ambient Mode & bypass extra motion-blur taps
+    const pr = this.effectivePixelRatio();
+    const w = Math.max(1, window.innerWidth);
+    const h = Math.max(1, window.innerHeight);
+    this.renderer.setPixelRatio(pr);
+    this.renderer.setSize(w, h, false);
+    this.postfx?.setSize(w, h, pr);
+    this.postfx?.setMotionBlur(enabled ? 0 : this.renderSettings.motionBlur);
   }
 
   private applyMood(partial: Partial<MoodSettings>): void {
@@ -229,6 +265,8 @@ export class DuskGridApp {
       this.bicyclists.dispose();
       this.traffic = new Traffic(this.city, this.simSettings.trafficDensity, this.citySettings.seed);
       this.bicyclists = new Bicyclists(this.city, this.simSettings.trafficDensity, this.citySettings.seed);
+      this.traffic.setAmbientMode(this.renderSettings.ambientMode);
+      this.bicyclists.setAmbientMode(this.renderSettings.ambientMode);
       this.scene.add(this.traffic.group, this.bicyclists.group);
       this.cameras.onTrafficChanged(this.traffic);
       this.refreshVehicleHud();
@@ -239,6 +277,7 @@ export class DuskGridApp {
       this.scene.remove(this.pedestrians.group);
       this.pedestrians.dispose();
       this.pedestrians = new Pedestrians(this.city, this.simSettings.pedestrianDensity, this.citySettings.seed);
+      this.pedestrians.setAmbientMode(this.renderSettings.ambientMode);
       this.scene.add(this.pedestrians.group);
       this.syncStats();
     }
@@ -252,15 +291,22 @@ export class DuskGridApp {
       this.postfx?.setCRT(this.renderSettings.crt);
       this.hud.syncCrtOverlay(this.renderSettings.crt, this.cameras.mode);
     }
+    if (partial.motionBlur !== undefined) {
+      this.postfx?.setMotionBlur(this.renderSettings.ambientMode ? 0 : this.renderSettings.motionBlur);
+    }
+    if (partial.ambientMode !== undefined) {
+      this.applyAmbientMode(this.renderSettings.ambientMode);
+    }
     this.postfx?.setBloom(this.renderSettings.bloom, this.atmosphere.mood.bloom);
     this.renderer.shadowMap.enabled = this.renderSettings.shadows;
     this.atmosphere.sun.castShadow = this.renderSettings.shadows;
     if (partial.pixelRatio !== undefined) {
+      const pr = this.effectivePixelRatio();
       const w = Math.max(1, window.innerWidth);
       const h = Math.max(1, window.innerHeight);
-      this.renderer.setPixelRatio(this.renderSettings.pixelRatio);
+      this.renderer.setPixelRatio(pr);
       this.renderer.setSize(w, h, false);
-      this.postfx?.setSize(w, h, this.renderSettings.pixelRatio);
+      this.postfx?.setSize(w, h, pr);
     }
     this.hud.syncRender(this.renderSettings);
   }
@@ -301,6 +347,8 @@ export class DuskGridApp {
     this.postfx?.setBloom(this.renderSettings.bloom, this.atmosphere.mood.bloom);
     this.otherCrtPref = false;
     this.postfx?.setCRT(this.renderSettings.crt);
+    this.postfx?.setMotionBlur(this.renderSettings.motionBlur);
+    this.applyAmbientMode(false);
     this.hud.syncCrtOverlay(this.renderSettings.crt, this.cameras.mode);
 
     this.hud.syncCity(this.citySettings);
@@ -345,6 +393,9 @@ export class DuskGridApp {
     this.traffic = new Traffic(this.city, this.simSettings.trafficDensity, this.citySettings.seed);
     this.pedestrians = new Pedestrians(this.city, this.simSettings.pedestrianDensity, this.citySettings.seed);
     this.bicyclists = new Bicyclists(this.city, this.simSettings.trafficDensity, this.citySettings.seed);
+    this.traffic.setAmbientMode(this.renderSettings.ambientMode);
+    this.pedestrians.setAmbientMode(this.renderSettings.ambientMode);
+    this.bicyclists.setAmbientMode(this.renderSettings.ambientMode);
     this.skyLife = new SkyLife(this.city, this.citySettings.seed);
     this.scene.add(this.city.group, this.traffic.group, this.pedestrians.group, this.bicyclists.group, this.skyLife.group);
 
@@ -372,8 +423,9 @@ export class DuskGridApp {
   }
 
   private resolutionString(): string {
-    const w = Math.round(window.innerWidth * this.renderSettings.pixelRatio);
-    const h = Math.round(window.innerHeight * this.renderSettings.pixelRatio);
+    const pr = this.effectivePixelRatio();
+    const w = Math.round(window.innerWidth * pr);
+    const h = Math.round(window.innerHeight * pr);
     return `${w}×${h}`;
   }
 
@@ -420,12 +472,13 @@ export class DuskGridApp {
   }
 
   private readonly onResize = (): void => {
+    const pr = this.effectivePixelRatio();
     const w = Math.max(1, window.innerWidth);
     const h = Math.max(1, window.innerHeight);
-    this.renderer.setPixelRatio(this.renderSettings.pixelRatio);
+    this.renderer.setPixelRatio(pr);
     this.renderer.setSize(w, h, false);
     this.cameras.resize(w, h);
-    this.postfx?.setSize(w, h, this.renderSettings.pixelRatio);
+    this.postfx?.setSize(w, h, pr);
   };
 
   private readonly onGlobalKeyDown = (e: KeyboardEvent): void => {
@@ -472,34 +525,80 @@ export class DuskGridApp {
       const next = !this.renderSettings.crt;
       this.applyRender({ crt: next });
       this.hud.showToast(`CRT Video: ${next ? 'ON' : 'OFF'}`);
+    } else if (e.code === 'KeyO') {
+      const next = !this.renderSettings.ambientMode;
+      this.applyRender({ ambientMode: next });
+      this.hud.showToast(`Ambient Mode: ${next ? 'ON (Optimized)' : 'OFF'}`);
     } else if (e.code === 'KeyR') {
       this.randomizeSeed();
     }
   };
 
-  private renderFrame(dt: number, driveCamera = true): void {
-    if (driveCamera) this.cameras.update(dt);
-    this.atmosphere.update(dt, this.atmoTime, this.cameras.camera);
+  private renderFrame(dt: number, driveCamera = true, forcePaused = false): void {
+    const paused = forcePaused || this.simSettings.paused;
+    if (driveCamera && !forcePaused) this.cameras.update(dt);
+    this.atmosphere.update(forcePaused ? 0 : dt, this.atmoTime, this.cameras.camera);
     this.city.applyLighting(this.atmosphere.state, this.atmoTime);
-    const simDt = this.simSettings.paused ? 0 : dt * this.simSettings.simSpeed;
+    const simDt = paused ? 0 : dt * this.simSettings.simSpeed;
     this.simTime += simDt;
+    const cull = this.renderSettings.ambientMode ? this.cullVolume : undefined;
+    if (cull) cull.update(this.cameras.camera);
     this.traffic.showMarker = this.cameras.mode !== 'dashcam';
-    this.traffic.update(simDt, this.simTime, this.atmosphere.state, this.pedestrians);
-    this.pedestrians.update(simDt, this.atmosphere.mood.rain, this.traffic.signals, this.simTime, this.traffic);
-    this.bicyclists.update(simDt, this.simTime, this.atmosphere.state, this.traffic.signals, this.traffic, this.pedestrians);
+    this.traffic.update(simDt, this.simTime, this.atmosphere.state, this.pedestrians, cull);
+    this.pedestrians.update(simDt, this.atmosphere.mood.rain, this.traffic.signals, this.simTime, this.traffic, cull);
+    this.bicyclists.update(simDt, this.simTime, this.atmosphere.state, this.traffic.signals, this.traffic, this.pedestrians, cull);
     this.skyLife.update(simDt, this.simTime, this.atmosphere.state);
     const camPos = this.cameras.camera.position;
     const camAlt = Math.max(0, camPos.y - this.city.groundHeight(camPos.x, camPos.z));
-    this.ambientAudio.update(camAlt, this.simSettings.paused);
+    const roadDist = this.computeRoadDistance(camPos.x, camPos.z, camAlt);
+    this.ambientAudio.update(camAlt, roadDist, this.atmosphere.mood.rain, paused);
     this.postfx?.setBloom(this.renderSettings.bloom, this.atmosphere.state.bloom);
-    this.postfx?.render(dt);
+    this.postfx?.render(forcePaused ? 0 : dt);
+  }
+
+  /** Approximate 3D distance from the camera to the nearest city road surface. */
+  private computeRoadDistance(x: number, z: number, alt: number): number {
+    const { half, pitch, road, edge } = this.city.layout;
+    const halfRoad = road * 0.5;
+    const clampedX = Math.max(-half, Math.min(half, x));
+    const clampedZ = Math.max(-half, Math.min(half, z));
+    const nearestLineX = Math.round((clampedX + half) / pitch) * pitch - half;
+    const nearestLineZ = Math.round((clampedZ + half) / pitch) * pitch - half;
+
+    // Distance to nearest N-S road (runs along Z in [-edge, edge])
+    const nsDx = Math.max(0, Math.abs(x - nearestLineX) - halfRoad);
+    const nsDz = Math.max(0, Math.abs(z) - edge);
+    const distNS = Math.hypot(nsDx, nsDz);
+
+    // Distance to nearest E-W road (runs along X in [-edge, edge])
+    const ewDz = Math.max(0, Math.abs(z - nearestLineZ) - halfRoad);
+    const ewDx = Math.max(0, Math.abs(x) - edge);
+    const distEW = Math.hypot(ewDx, ewDz);
+
+    const horizRoadDist = Math.min(distNS, distEW);
+    return Math.hypot(alt, horizRoadDist * 0.65);
   }
 
   private readonly loop = (now: number): void => {
+    const cap = !this.benchmark.active ? this.renderSettings.fpsCap : 0;
     const rawMs = Math.max(0.1, now - this.lastTime);
-    const dt = Math.min(0.05, Math.max(0.0001, rawMs / 1000));
-    this.lastTime = now;
-    this.atmoTime += dt;
+    if (cap > 0) {
+      const minIntervalMs = 1000 / cap;
+      if (rawMs < minIntervalMs - 0.5) {
+        this.rafId = requestAnimationFrame(this.loop);
+        return;
+      }
+      // Keep steady phase alignment so 24/30/60 FPS stays rock-solid without drift.
+      this.lastTime = rawMs > minIntervalMs * 2 ? now : now - (rawMs % minIntervalMs);
+    } else {
+      this.lastTime = now;
+    }
+
+    const menuPaused = this.hud.isMenuOpen() && !this.benchmark.active;
+    const dt = Math.min(0.08, Math.max(0.0001, rawMs / 1000));
+    if (!menuPaused) {
+      this.atmoTime += dt;
+    }
 
     this.recentFrameMs.push(rawMs);
     if (this.recentFrameMs.length > 120) this.recentFrameMs.shift();
@@ -516,7 +615,7 @@ export class DuskGridApp {
         this.renderer.info.render.drawCalls || this.renderer.info.render.calls,
         this.renderer.info.render.triangles,
       );
-      this.renderFrame(dt, false);
+      this.renderFrame(dt, false, false);
       this.hud.syncBenchmarkProgress(progress);
       if (nextStep) {
         this.spawnAgents(nextStep.vehicles, nextStep.pedestrians);
@@ -525,8 +624,10 @@ export class DuskGridApp {
         this.cameras.onWorldChanged(this.city, this.traffic, true);
         this.hud.showBenchmarkResult(result);
       }
+    } else if (menuPaused) {
+      this.renderFrame(0, false, true);
     } else {
-      this.renderFrame(dt, true);
+      this.renderFrame(dt, true, false);
     }
 
     this.fpsAccum += dt;

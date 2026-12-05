@@ -53,6 +53,7 @@ export class Atmosphere {
   private readonly sunDir = new Vector3();
   private readonly moonDir = new Vector3();
   private shadowExtent = 150;
+  private ambientMode = false;
 
   constructor(private readonly scene: Scene, private readonly renderer: WebGPURenderer) {
     this.sun = new DirectionalLight(0xffffff, 2);
@@ -81,6 +82,12 @@ export class Atmosphere {
     this.ready = true;
     this.envDirty = true;
     this.envTimer = 0;
+  }
+
+  setAmbientMode(enabled: boolean): void {
+    this.ambientMode = enabled;
+    // Scale sky dome so it stays safely inside the tightened Ambient Mode camera.far (900m).
+    this.sky.mesh.scale.setScalar(enabled ? 0.24 : 1.0);
   }
 
   setShadowExtent(e: number): void {
@@ -165,7 +172,8 @@ export class Atmosphere {
 
     // --- fog & exposure
     this.fog.color.copy(f.fog).multiply(_tint).lerp(f.horizon, 0.15);
-    this.fog.density = f.fogDensity * m.fog * (1 + m.rain * 0.6);
+    const baseFog = f.fogDensity * m.fog * (1 + m.rain * 0.6);
+    this.fog.density = this.ambientMode ? Math.max(0.0028, baseFog * 1.9) : baseFog;
     this.renderer.toneMappingExposure = f.exposure * m.exposure;
     this.scene.environmentIntensity = Math.max(0.32, f.env * 1.15);
 

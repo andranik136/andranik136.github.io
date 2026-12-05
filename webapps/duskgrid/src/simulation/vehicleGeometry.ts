@@ -1,22 +1,40 @@
-import { BoxGeometry, BufferGeometry, CanvasTexture, ClampToEdgeWrapping, CylinderGeometry, ExtrudeGeometry, Shape, SRGBColorSpace, TorusGeometry } from 'three';
+import {
+  BoxGeometry,
+  BufferGeometry,
+  CanvasTexture,
+  ClampToEdgeWrapping,
+  CylinderGeometry,
+  Float32BufferAttribute,
+  SRGBColorSpace,
+  Texture,
+  TextureLoader,
+} from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import { mergeColored } from '../generator/geometry';
+
+import sedanUvUrl from '../assets/textures/vehicles/sedan-uv.png';
+import taxiUvUrl from '../assets/textures/vehicles/taxi-uv.png';
+import suvUvUrl from '../assets/textures/vehicles/suv-uv.png';
+import pickupUvUrl from '../assets/textures/vehicles/pickup-uv.png';
+import vanUvUrl from '../assets/textures/vehicles/van-uv.png';
+import busUvUrl from '../assets/textures/vehicles/bus-uv.png';
+import policeUvUrl from '../assets/textures/vehicles/police-uv.png';
+import pizzaUvUrl from '../assets/textures/vehicles/pizza-uv.png';
+import wheelUvUrl from '../assets/textures/vehicles/wheel-uv.png';
 
 /*
- * True-scale (metric) procedural vehicle models:
+ * GTA 3 / PS2-style simplified low-poly vehicle models:
  *   +Z forward, +Y up, ground contact at y = 0, centered on X = 0 and Z = 0.
  *
- * Every archetype carves real semicircular wheel-arch cutouts into its lower
- * body profile and narrows internal chassis cores strictly between tire tracks
- * so tires and 5-spoke alloys never clip body panels or cladding.
+ * Each archetype is ONE single lofted low-poly body shell (~120-160 tris) with
+ * exact 4-quadrant UV wrap coordinates (Side, Top, Front, Rear) + ONE low-poly
+ * 12-sided UV-mapped rotating wheel cylinder (~48 tris) + minimal emissive overlays
+ * for glowing headlights, taillights, taxi/pizza signs, and police lightbars.
  */
 
 export type VehicleKind = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
 
 export interface VehicleModelBundle {
   body: BufferGeometry;
-  details: BufferGeometry;
-  glass: BufferGeometry;
   headlights: BufferGeometry;
   taillights: BufferGeometry;
   sign?: BufferGeometry;
@@ -31,1086 +49,492 @@ export interface VehicleModelBundle {
   dualRear: boolean;
 }
 
-interface ColoredPart {
-  geo: BufferGeometry;
-  color: string;
+export interface VehicleTextureSet {
+  wraps: Texture[];
+  wheel: Texture;
 }
 
-const GLASS = '#11161f';
-const TYRE = '#131417';
-const WHEEL_WELL = '#0a0b0e';
-const ALLOY = '#c5ccd4';
-const HUB = '#7b838e';
-const CHROME = '#d2d7de';
-const TRIM = '#1b1d22';
-const BUMPER_DARK = '#202329';
-const PLATE = '#e2e5ea';
-const BEDLINER = '#181a1e';
-const BUS_ROOF = '#dfe2e6';
-const HVAC = '#aeb4bc';
+const WRAP_URLS: string[] = [
+  sedanUvUrl,
+  taxiUvUrl,
+  suvUvUrl,
+  pickupUvUrl,
+  vanUvUrl,
+  busUvUrl,
+  policeUvUrl,
+  pizzaUvUrl,
+];
+
+let cachedTextures: VehicleTextureSet | null = null;
+
+/** Load (and cache) the 8 GTA 3-style vehicle UV wrap PNGs plus the shared rotating wheel texture. */
+export function getVehicleTextures(): VehicleTextureSet {
+  if (cachedTextures) return cachedTextures;
+  const loader = new TextureLoader();
+  const load = (url: string): Texture => {
+    const tex = loader.load(url);
+    tex.colorSpace = SRGBColorSpace;
+    tex.wrapS = ClampToEdgeWrapping;
+    tex.wrapT = ClampToEdgeWrapping;
+    tex.premultiplyAlpha = false;
+    tex.anisotropy = 4;
+    return tex;
+  };
+  cachedTextures = {
+    wraps: WRAP_URLS.map(load),
+    wheel: load(wheelUvUrl),
+  };
+  return cachedTextures;
+}
+
+interface CrossSection {
+  /** Longitudinal position from rear (-L/2) to front (+L/2). */
+  z: number;
+  /** Lower sill / bumper bottom Y. */
+  yBot: number;
+  /** Beltline / fender / hood edge Y. */
+  yBelt: number;
+  /** Roof / upper deck Y (equals yBelt outside cabin). */
+  yTop: number;
+  /** Half-width at sill. */
+  wBot: number;
+  /** Half-width at beltline. */
+  wBelt: number;
+  /** Half-width at roof / top edge. */
+  wTop: number;
+}
+
+type V3 = [number, number, number];
+type V2 = [number, number];
 
 /**
- * Extrude a closed 2D longitudinal side profile (x = Z from rear to front, y = height)
- * centered across `width` along X.
+ * Build a single low-poly lofted automotive shell with exact 4-quadrant UV mapping:
+ *   Top-Left     (u: 0.02..0.48, v: 0.52..0.98) -> Side Profile (rear -> front, bottom -> roof)
+ *   Bottom-Left  (u: 0.02..0.48, v: 0.02..0.48) -> Top Plan     (rear -> front, left -> right)
+ *   Top-Right    (u: 0.52..0.98, v: 0.52..0.98) -> Front Fascia (left -> right, bottom -> front belt)
+ *   Bottom-Right (u: 0.52..0.98, v: 0.02..0.48) -> Rear Fascia  (left -> right, bottom -> rear belt)
  */
-function extrudeSideProfile(
-  points: [number, number][],
-  width: number,
-  bevelThickness = 0.04,
-  bevelSize = 0.03,
-): BufferGeometry {
-  const innerW = Math.max(0.05, width - bevelThickness * 2);
-  const shape = new Shape();
-  shape.moveTo(points[0][0], points[0][1]);
-  for (let i = 1; i < points.length; i++) {
-    shape.lineTo(points[i][0], points[i][1]);
-  }
-  shape.closePath();
+function buildLoftedBody(sections: CrossSection[], W: number, L: number): BufferGeometry {
+  const pos: number[] = [];
+  const uvs: number[] = [];
 
-  const geo = new ExtrudeGeometry(shape, {
-    depth: innerW,
-    bevelEnabled: bevelThickness > 0 && bevelSize > 0,
-    bevelThickness,
-    bevelSize,
-    bevelSegments: 2,
-    curveSegments: 1,
-  });
-  geo.translate(0, 0, -innerW / 2);
-  geo.rotateY(-Math.PI / 2);
+  const zMin = -L * 0.5;
+  const zSpan = Math.max(0.01, L);
+  const xHalf = Math.max(0.01, W * 0.5);
+
+  let yMin = Infinity;
+  let yMax = -Infinity;
+  for (const s of sections) {
+    if (s.yBot < yMin) yMin = s.yBot;
+    if (s.yTop > yMax) yMax = s.yTop;
+  }
+  const ySpan = Math.max(0.01, yMax - yMin);
+  const first = sections[0];
+  const last = sections[sections.length - 1];
+  const yRearSpan = Math.max(0.01, first.yBelt - first.yBot);
+  const yFrontSpan = Math.max(0.01, last.yBelt - last.yBot);
+
+  const clamp01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v);
+
+  const uvSide = (v: V3): V2 => [
+    0.02 + 0.46 * clamp01((v[2] - zMin) / zSpan),
+    0.52 + 0.46 * clamp01((v[1] - yMin) / ySpan),
+  ];
+  const uvTop = (v: V3): V2 => [
+    0.02 + 0.46 * clamp01((v[2] - zMin) / zSpan),
+    0.02 + 0.46 * clamp01((v[0] + xHalf) / (2 * xHalf)),
+  ];
+  const uvFront = (v: V3): V2 => [
+    0.52 + 0.46 * clamp01((v[0] + xHalf) / (2 * xHalf)),
+    0.52 + 0.46 * clamp01((v[1] - last.yBot) / yFrontSpan),
+  ];
+  const uvRear = (v: V3): V2 => [
+    0.52 + 0.46 * clamp01((v[0] + xHalf) / (2 * xHalf)),
+    0.02 + 0.46 * clamp01((v[1] - first.yBot) / yRearSpan),
+  ];
+  const uvUnder = (): V2 => [0.05, 0.53];
+
+  const pushQuad = (a: V3, b: V3, c: V3, d: V3, uvFn: (v: V3) => V2) => {
+    const ua = uvFn(a);
+    const ub = uvFn(b);
+    const uc = uvFn(c);
+    const ud = uvFn(d);
+    pos.push(...a, ...b, ...c, ...a, ...c, ...d);
+    uvs.push(...ua, ...ub, ...uc, ...ua, ...uc, ...ud);
+  };
+
+  const ring = (s: CrossSection): [V3, V3, V3, V3, V3, V3] => [
+    [-s.wBot, s.yBot, s.z], // 0: bottom-left (-X)
+    [-s.wBelt, s.yBelt, s.z], // 1: belt-left (-X)
+    [-s.wTop, s.yTop, s.z], // 2: top-left (-X)
+    [s.wTop, s.yTop, s.z], // 3: top-right (+X)
+    [s.wBelt, s.yBelt, s.z], // 4: belt-right (+X)
+    [s.wBot, s.yBot, s.z], // 5: bottom-right (+X)
+  ];
+
+  const rings = sections.map(ring);
+
+  for (let i = 0; i < rings.length - 1; i++) {
+    const r0 = rings[i];
+    const r1 = rings[i + 1];
+    // Outward CCW winding verified for +Z forward, +Y up, +X right:
+    // Left lower (-X outward)
+    pushQuad(r0[0], r1[0], r1[1], r0[1], uvSide);
+    // Left upper cabin (-X outward, only when above beltline)
+    if (sections[i].yTop > sections[i].yBelt + 0.01 || sections[i + 1].yTop > sections[i + 1].yBelt + 0.01) {
+      pushQuad(r0[1], r1[1], r1[2], r0[2], uvSide);
+    }
+    // Top surface (+Y outward: hood, windshield, roof, rear glass, trunk)
+    pushQuad(r0[2], r1[2], r1[3], r0[3], uvTop);
+    // Right upper cabin (+X outward)
+    if (sections[i].yTop > sections[i].yBelt + 0.01 || sections[i + 1].yTop > sections[i + 1].yBelt + 0.01) {
+      pushQuad(r0[3], r1[3], r1[4], r0[4], uvSide);
+    }
+    // Right lower (+X outward)
+    pushQuad(r0[4], r1[4], r1[5], r0[5], uvSide);
+    // Flat dark underside (-Y outward)
+    pushQuad(r0[5], r1[5], r1[0], r0[0], uvUnder);
+  }
+
+  // Rear fascia cap (-Z outward)
+  const rFirst = rings[0];
+  pushQuad(rFirst[0], rFirst[1], rFirst[4], rFirst[5], uvRear);
+  if (first.yTop > first.yBelt + 0.01) {
+    pushQuad(rFirst[1], rFirst[2], rFirst[3], rFirst[4], uvTop);
+  }
+
+  // Front fascia cap (+Z outward)
+  const rLast = rings[rings.length - 1];
+  pushQuad(rLast[5], rLast[4], rLast[1], rLast[0], uvFront);
+  if (last.yTop > last.yBelt + 0.01) {
+    pushQuad(rLast[4], rLast[3], rLast[2], rLast[1], uvTop);
+  }
+
+  const geo = new BufferGeometry();
+  geo.setAttribute('position', new Float32BufferAttribute(pos, 3));
+  geo.setAttribute('uv', new Float32BufferAttribute(uvs, 2));
+  geo.computeVertexNormals();
+  geo.computeBoundingSphere();
   return geo;
 }
 
 /**
- * Extrude a lower vehicle body from rear-to-front upper contour points and carve
- * semicircular wheel-arch cutouts along the bottom edge around each axle.
+ * Single low-poly 12-sided UV-mapped wheel cylinder (~48 tris).
+ * End caps map directly to the circular GTA 3 alloy rim + tire sidewall in wheel-uv.png;
+ * tread barrel maps to the matte dark rubber outer border.
  */
-function extrudeLowerBodyWithArches(
-  upperPoints: [number, number][],
-  bottomY: number,
-  axleZs: number[],
-  wheelRadius: number,
-  width: number,
-  bevelThickness = 0.04,
-  bevelSize = 0.03,
-): BufferGeometry {
-  const archR = wheelRadius + 0.07 + bevelSize;
-  const sortedAxles = [...axleZs].sort((a, b) => b - a);
-  const pts: [number, number][] = [...upperPoints];
+function buildUVWheelGeometry(radius: number, width: number, dual = false): BufferGeometry {
+  const makeSingle = (xOffset: number): BufferGeometry => {
+    const raw = new CylinderGeometry(radius, radius, width, 12, 1, false);
+    raw.rotateZ(Math.PI / 2);
+    const geo = raw.toNonIndexed();
+    raw.dispose();
+    geo.computeVertexNormals();
 
-  for (const az of sortedAxles) {
-    pts.push([az + archR, bottomY]);
-    for (let k = 0; k <= 8; k++) {
-      const ang = (k / 8) * Math.PI;
-      const pz = az + Math.cos(ang) * archR;
-      const py = Math.max(bottomY, wheelRadius + Math.sin(ang) * (archR * 0.92));
-      pts.push([pz, py]);
+    const p = geo.getAttribute('position');
+    const n = geo.getAttribute('normal');
+    const uvAttr = geo.getAttribute('uv');
+    for (let i = 0; i < p.count; i++) {
+      const nx = Math.abs(n.getX(i));
+      if (nx > 0.7) {
+        // Circular rim + sidewall end cap
+        const u = 0.5 + (p.getZ(i) / radius) * 0.49;
+        const v = 0.5 + (p.getY(i) / radius) * 0.49;
+        uvAttr.setXY(i, u, v);
+      } else {
+        // Matte dark rubber tread barrel
+        uvAttr.setXY(i, 0.04, 0.5);
+      }
     }
-    pts.push([az - archR, bottomY]);
-  }
-
-  return extrudeSideProfile(pts, width, bevelThickness, bevelSize);
-}
-
-function buildWheelParts(x: number, y: number, z: number, radius: number, width: number, dual = false): ColoredPart[] {
-  const parts: ColoredPart[] = [];
-  const sign = x >= 0 ? 1 : -1;
-  const offsets = dual ? [x - sign * (width * 0.56), x + sign * (width * 0.02)] : [x];
-  for (const wx of offsets) {
-    parts.push({
-      geo: new CylinderGeometry(radius, radius, width, 18).rotateZ(Math.PI / 2).translate(wx, y, z),
-      color: TYRE,
-    });
-  }
-  const faceX = x + sign * (dual ? width * 0.52 : width * 0.5 + 0.008);
-  parts.push(
-    // Outer alloy rim lip (hollow torus so the dark dish & 5 spokes pop cleanly)
-    {
-      geo: new TorusGeometry(radius * 0.56, radius * 0.065, 8, 18).rotateY(Math.PI / 2).translate(faceX, y, z),
-      color: ALLOY,
-    },
-    // Inner dark dish / brake rotor backing behind spokes
-    {
-      geo: new CylinderGeometry(radius * 0.54, radius * 0.54, 0.022, 14).rotateZ(Math.PI / 2).translate(faceX - sign * 0.01, y, z),
-      color: '#16181d',
-    },
-    // Center hubcap
-    {
-      geo: new CylinderGeometry(radius * 0.21, radius * 0.21, 0.036, 10).rotateZ(Math.PI / 2).translate(faceX + sign * 0.006, y, z),
-      color: HUB,
-    },
-  );
-  // 5 radial alloy spokes
-  for (let s = 0; s < 5; s++) {
-    const a = (s * Math.PI * 2) / 5;
-    parts.push({
-      geo: new BoxGeometry(0.024, radius * 0.56, radius * 0.14)
-        .rotateX(a)
-        .translate(faceX + sign * 0.004, y + Math.cos(a) * radius * 0.28, z + Math.sin(a) * radius * 0.28),
-      color: ALLOY,
-    });
-  }
-  return parts;
-}
-
-function makeWheelLiner(x: number, y: number, z: number, radius: number, width: number, dual = false): ColoredPart {
-  const sign = x >= 0 ? 1 : -1;
-  const linerX = dual ? x - sign * (width * 0.88) : x - sign * (width * 0.56);
-  return {
-    geo: new CylinderGeometry(radius * 1.14, radius * 1.14, 0.05, 14).rotateZ(Math.PI / 2).translate(linerX, y + 0.02, z),
-    color: WHEEL_WELL,
+    uvAttr.needsUpdate = true;
+    if (xOffset !== 0) geo.translate(xOffset, 0, 0);
+    return geo;
   };
-}
 
-function buildWheelGeometry(radius: number, width: number, dual = false): BufferGeometry {
-  return mergeColored(buildWheelParts(0, 0, 0, radius, width, dual));
-}
-
-function makeAxles(
-  halfTrack: number,
-  axleZs: [number, number],
-  radius: number,
-  width: number,
-  dualRear = false,
-  includeStaticWheels = true,
-): ColoredPart[] {
-  const out: ColoredPart[] = [];
-  axleZs.forEach((z, idx) => {
-    const dual = dualRear && idx === 0;
-    out.push(makeWheelLiner(-halfTrack, radius, z, radius, width, dual));
-    out.push(makeWheelLiner(halfTrack, radius, z, radius, width, dual));
-    if (includeStaticWheels) {
-      out.push(...buildWheelParts(-halfTrack, radius, z, radius, width, dual));
-      out.push(...buildWheelParts(halfTrack, radius, z, radius, width, dual));
-    }
-  });
-  return out;
-}
-
-function makeMirrors(halfWidth: number, y: number, z: number, tall = false): ColoredPart[] {
-  const mh = tall ? 0.24 : 0.10;
-  const mw = tall ? 0.11 : 0.14;
-  const md = tall ? 0.09 : 0.09;
-  const out: ColoredPart[] = [];
-  for (const s of [-1, 1]) {
-    out.push(
-      { geo: new BoxGeometry(0.08, 0.035, 0.04).translate(s * (halfWidth + 0.03), y - 0.01, z), color: TRIM },
-      { geo: new BoxGeometry(mw, mh, md).translate(s * (halfWidth + 0.08), y + (tall ? 0.05 : 0.01), z - 0.01), color: TRIM },
-    );
-  }
-  return out;
-}
-
-function makeDoorHandles(halfWidth: number, y: number, zs: number[]): ColoredPart[] {
-  const out: ColoredPart[] = [];
-  for (const z of zs) {
-    for (const s of [-1, 1]) {
-      out.push({
-        geo: new BoxGeometry(0.025, 0.032, 0.16).translate(s * (halfWidth + 0.005), y, z),
-        color: TRIM,
-      });
-    }
-  }
-  return out;
-}
-
-function makeSharkFin(y: number, z: number): ColoredPart {
-  return {
-    geo: new BoxGeometry(0.045, 0.075, 0.16).rotateX(-0.22).translate(0, y, z),
-    color: TRIM,
-  };
-}
-
-function makePlates(yFront: number, zFront: number, yRear: number, zRear: number): ColoredPart[] {
-  return [
-    { geo: new BoxGeometry(0.42, 0.11, 0.02).translate(0, yFront, zFront), color: PLATE },
-    { geo: new BoxGeometry(0.42, 0.11, 0.02).translate(0, yRear, zRear), color: PLATE },
-  ];
+  if (!dual) return makeSingle(0);
+  const inner = makeSingle(-width * 0.56);
+  const outer = makeSingle(width * 0.02);
+  const merged = mergeGeometries([inner, outer]) as BufferGeometry;
+  inner.dispose();
+  outer.dispose();
+  return merged;
 }
 
 function mergeLights(boxes: [number, number, number, number, number, number][]): BufferGeometry {
   const list = boxes.map(([w, h, d, x, y, z]) => new BoxGeometry(w, h, d).translate(x, y, z));
-  return mergeGeometries(list) as BufferGeometry;
+  const merged = mergeGeometries(list) as BufferGeometry;
+  list.forEach((g) => g.dispose());
+  return merged;
 }
 
-const GLASS_BASE = '#4f7191';
-
-/** Partition exterior trim parts from window glass geometry so glass receives its own sky-reflecting shader. */
-function splitDetailsAndGlass(parts: ColoredPart[]): { details: BufferGeometry; glass: BufferGeometry } {
-  const detailParts: ColoredPart[] = [];
-  const glassParts: ColoredPart[] = [];
-  for (const p of parts) {
-    if (p.color === GLASS) glassParts.push({ geo: p.geo, color: GLASS_BASE });
-    else detailParts.push(p);
-  }
+/** Helper for building standard front/rear light overlays flush with the nose & tail caps. */
+function makeStandardLights(W: number, L: number, frontY: number, rearY: number): {
+  headlights: BufferGeometry;
+  taillights: BufferGeometry;
+} {
+  const lx = W * 0.35;
+  const lw = W * 0.19;
   return {
-    details: mergeColored(detailParts),
-    glass: glassParts.length ? mergeColored(glassParts) : new BoxGeometry(0, 0, 0),
+    headlights: mergeLights([
+      [lw, 0.14, 0.04, -lx, frontY, L * 0.5 + 0.015],
+      [lw, 0.14, 0.04, lx, frontY, L * 0.5 + 0.015],
+    ]),
+    taillights: mergeLights([
+      [lw * 1.12, 0.14, 0.04, -lx, rearY, -L * 0.5 - 0.015],
+      [lw * 1.12, 0.14, 0.04, lx, rearY, -L * 0.5 - 0.015],
+    ]),
   };
 }
 
 /* ---------------------------------------------------------- 0: Sedan (4.66m) */
 
-function buildSedan(includeStaticWheels: boolean): VehicleModelBundle {
+function buildSedan(): VehicleModelBundle {
   const W = 1.84;
+  const L = 4.66;
+  const hw = W * 0.5;
+  const sections: CrossSection[] = [
+    { z: -2.33, yBot: 0.30, yBelt: 0.90, yTop: 0.90, wBot: hw * 0.90, wBelt: hw * 0.95, wTop: hw * 0.92 },
+    { z: -1.80, yBot: 0.25, yBelt: 0.94, yTop: 0.94, wBot: hw * 0.96, wBelt: hw, wTop: hw * 0.96 },
+    { z: -1.10, yBot: 0.25, yBelt: 0.95, yTop: 1.44, wBot: hw * 0.96, wBelt: hw, wTop: hw * 0.78 },
+    { z: 0.36, yBot: 0.25, yBelt: 0.95, yTop: 1.44, wBot: hw * 0.96, wBelt: hw, wTop: hw * 0.78 },
+    { z: 1.05, yBot: 0.25, yBelt: 0.93, yTop: 0.93, wBot: hw * 0.96, wBelt: hw, wTop: hw * 0.95 },
+    { z: 2.05, yBot: 0.26, yBelt: 0.84, yTop: 0.84, wBot: hw * 0.94, wBelt: hw * 0.96, wTop: hw * 0.91 },
+    { z: 2.33, yBot: 0.30, yBelt: 0.76, yTop: 0.76, wBot: hw * 0.88, wBelt: hw * 0.92, wTop: hw * 0.88 },
+  ];
   const wheelR = 0.33;
   const wheelW = 0.22;
-  const halfTrack = 0.79;
-  const axles: [number, number] = [-1.38, 1.38];
-  const body = mergeColored([
-    {
-      geo: extrudeLowerBodyWithArches(
-        [
-          [-2.24, 0.24],
-          [-2.28, 0.88],
-          [-1.56, 0.94],
-          [0.92, 0.92],
-          [2.16, 0.72],
-          [2.29, 0.50],
-          [2.26, 0.22],
-        ],
-        0.23,
-        axles,
-        wheelR,
-        W - 0.02,
-      ),
-      color: '#ffffff',
-    },
-    {
-      geo: extrudeSideProfile(
-        [
-          [-1.52, 0.90],
-          [-0.96, 1.40],
-          [0.34, 1.40],
-          [0.94, 0.90],
-        ],
-        W * 0.82,
-        0.035,
-        0.025,
-      ),
-      color: '#ffffff',
-    },
-  ]);
-
-  const { details, glass } = splitDetailsAndGlass([
-    {
-      geo: extrudeSideProfile(
-        [
-          [-1.34, 0.95],
-          [-0.92, 1.33],
-          [0.30, 1.33],
-          [0.80, 0.95],
-        ],
-        W * 0.835,
-        0.0,
-        0.0,
-      ),
-      color: GLASS,
-    },
-    { geo: new BoxGeometry(W * 0.845, 0.36, 0.09).translate(0, 1.14, -0.18), color: TRIM },
-    { geo: new BoxGeometry(W * 0.76, 0.03, 0.78).rotateX(0.68).translate(0, 1.17, 0.62), color: GLASS },
-    { geo: new BoxGeometry(W * 0.74, 0.03, 0.72).rotateX(-0.67).translate(0, 1.17, -1.22), color: GLASS },
-    // Narrow central underbody pan (strictly between tire tracks) + mid rocker sill
-    { geo: new BoxGeometry(1.18, 0.08, 4.30).translate(0, 0.20, 0), color: TRIM },
-    { geo: new BoxGeometry(W - 0.02, 0.06, 1.80).translate(0, 0.23, 0), color: TRIM },
-    // Front grille + chrome accent + lower intake
-    { geo: new BoxGeometry(0.92, 0.20, 0.04).translate(0, 0.53, 2.31), color: TRIM },
-    { geo: new BoxGeometry(0.86, 0.035, 0.05).translate(0, 0.56, 2.315), color: CHROME },
-    { geo: new BoxGeometry(1.16, 0.11, 0.04).translate(0, 0.30, 2.30), color: BUMPER_DARK },
-    // Rear bumper lower diffuser + exhaust tips
-    { geo: new BoxGeometry(1.66, 0.13, 0.05).translate(0, 0.28, -2.30), color: BUMPER_DARK },
-    { geo: new CylinderGeometry(0.04, 0.04, 0.08, 8).rotateX(Math.PI / 2).translate(-0.56, 0.24, -2.33), color: CHROME },
-    { geo: new CylinderGeometry(0.04, 0.04, 0.08, 8).rotateX(Math.PI / 2).translate(0.56, 0.24, -2.33), color: CHROME },
-    makeSharkFin(1.45, -0.78),
-    ...makeDoorHandles(W * 0.49, 0.84, [0.15, -0.72]),
-    ...makeMirrors(W * 0.44, 0.96, 0.60),
-    ...makePlates(0.36, 2.325, 0.54, -2.32),
-    ...makeAxles(halfTrack, axles, wheelR, wheelW, false, includeStaticWheels),
-  ]);
-
-  const headlights = mergeLights([
-    [0.32, 0.11, 0.05, -0.64, 0.60, 2.29],
-    [0.32, 0.11, 0.05, 0.64, 0.60, 2.29],
-  ]);
-
-  const taillights = mergeLights([
-    [0.40, 0.12, 0.05, -0.62, 0.74, -2.30],
-    [0.40, 0.12, 0.05, 0.62, 0.74, -2.30],
-    [0.24, 0.035, 0.04, 0, 0.95, -1.56],
-  ]);
-
+  const lights = makeStandardLights(W, L, 0.58, 0.68);
   return {
-    body,
-    details,
-    glass,
-    headlights,
-    taillights,
-    wheel: buildWheelGeometry(wheelR, wheelW, false),
+    body: buildLoftedBody(sections, W, L),
+    ...lights,
+    wheel: buildUVWheelGeometry(wheelR, wheelW),
     wheelRadius: wheelR,
     wheelWidth: wheelW,
-    halfTrack,
-    axleZs: axles,
+    halfTrack: 0.83,
+    axleZs: [-1.38, 1.38],
     dualRear: false,
   };
 }
 
-/* ----------------------------------------------------------- 1: Taxi (4.72m) */
+/* ---------------------------------------------------------- 1: Taxi (4.72m) */
 
-function buildTaxi(includeStaticWheels: boolean): VehicleModelBundle {
+function buildTaxi(): VehicleModelBundle {
   const W = 1.86;
-  const wheelR = 0.33;
+  const L = 4.72;
+  const hw = W * 0.5;
+  const sections: CrossSection[] = [
+    { z: -2.36, yBot: 0.30, yBelt: 0.92, yTop: 0.92, wBot: hw * 0.90, wBelt: hw * 0.95, wTop: hw * 0.92 },
+    { z: -1.80, yBot: 0.25, yBelt: 0.96, yTop: 0.96, wBot: hw * 0.96, wBelt: hw, wTop: hw * 0.96 },
+    { z: -1.12, yBot: 0.25, yBelt: 0.96, yTop: 1.48, wBot: hw * 0.96, wBelt: hw, wTop: hw * 0.79 },
+    { z: 0.38, yBot: 0.25, yBelt: 0.96, yTop: 1.48, wBot: hw * 0.96, wBelt: hw, wTop: hw * 0.79 },
+    { z: 1.06, yBot: 0.25, yBelt: 0.94, yTop: 0.94, wBot: hw * 0.96, wBelt: hw, wTop: hw * 0.95 },
+    { z: 2.08, yBot: 0.26, yBelt: 0.86, yTop: 0.86, wBot: hw * 0.94, wBelt: hw * 0.96, wTop: hw * 0.91 },
+    { z: 2.36, yBot: 0.30, yBelt: 0.78, yTop: 0.78, wBot: hw * 0.88, wBelt: hw * 0.92, wTop: hw * 0.88 },
+  ];
+  const wheelR = 0.34;
   const wheelW = 0.22;
-  const halfTrack = 0.80;
-  const axles: [number, number] = [-1.40, 1.40];
-  const body = mergeColored([
-    {
-      geo: extrudeLowerBodyWithArches(
-        [
-          [-2.27, 0.25],
-          [-2.31, 0.92],
-          [-1.58, 0.97],
-          [0.94, 0.94],
-          [2.19, 0.74],
-          [2.32, 0.50],
-          [2.28, 0.23],
-        ],
-        0.24,
-        axles,
-        wheelR,
-        W - 0.02,
-      ),
-      color: '#ffffff',
-    },
-    {
-      geo: extrudeSideProfile(
-        [
-          [-1.54, 0.92],
-          [-0.98, 1.44],
-          [0.36, 1.44],
-          [0.96, 0.92],
-        ],
-        W * 0.83,
-        0.035,
-        0.025,
-      ),
-      color: '#ffffff',
-    },
-  ]);
-
-  const { details, glass } = splitDetailsAndGlass([
-    {
-      geo: extrudeSideProfile(
-        [
-          [-1.36, 0.97],
-          [-0.93, 1.37],
-          [0.32, 1.37],
-          [0.82, 0.97],
-        ],
-        W * 0.845,
-        0.0,
-        0.0,
-      ),
-      color: GLASS,
-    },
-    { geo: new BoxGeometry(W * 0.855, 0.37, 0.10).translate(0, 1.17, -0.18), color: TRIM },
-    { geo: new BoxGeometry(W * 0.77, 0.03, 0.78).rotateX(0.68).translate(0, 1.20, 0.64), color: GLASS },
-    { geo: new BoxGeometry(W * 0.75, 0.03, 0.72).rotateX(-0.67).translate(0, 1.20, -1.24), color: GLASS },
-    // Checkered black/white taxi side stripe between wheel arches + narrow central underbody
-    ...Array.from({ length: 12 }, (_, idx) => {
-      const cz = -0.77 + idx * 0.14;
-      const parts: ColoredPart[] = [];
-      for (const s of [-1, 1]) {
-        parts.push(
-          { geo: new BoxGeometry(0.02, 0.06, 0.135).translate(s * (W * 0.495), 0.61, cz), color: idx % 2 === 0 ? '#121316' : '#f2f4f7' },
-          { geo: new BoxGeometry(0.02, 0.06, 0.135).translate(s * (W * 0.495), 0.67, cz), color: idx % 2 === 0 ? '#f2f4f7' : '#121316' },
-        );
-      }
-      return parts;
-    }).flat(),
-    { geo: new BoxGeometry(W + 0.01, 0.05, 1.84).translate(0, 0.51, 0), color: TRIM },
-    { geo: new BoxGeometry(1.20, 0.08, 4.38).translate(0, 0.21, 0), color: TRIM },
-    { geo: new BoxGeometry(0.96, 0.21, 0.04).translate(0, 0.54, 2.34), color: TRIM },
-    { geo: new BoxGeometry(0.90, 0.04, 0.05).translate(0, 0.56, 2.345), color: CHROME },
-    { geo: new BoxGeometry(1.70, 0.14, 0.05).translate(0, 0.29, -2.33), color: BUMPER_DARK },
-    { geo: new BoxGeometry(0.56, 0.045, 0.22).translate(0, 1.485, -0.15), color: TRIM },
-    ...makeDoorHandles(W * 0.49, 0.86, [0.16, -0.72]),
-    ...makeMirrors(W * 0.44, 0.99, 0.62),
-    ...makePlates(0.36, 2.355, 0.56, -2.35),
-    ...makeAxles(halfTrack, axles, wheelR, wheelW, false, includeStaticWheels),
-  ]);
-
-  const headlights = mergeLights([
-    [0.32, 0.11, 0.05, -0.65, 0.61, 2.32],
-    [0.32, 0.11, 0.05, 0.65, 0.61, 2.32],
-  ]);
-
-  const taillights = mergeLights([
-    [0.40, 0.13, 0.05, -0.63, 0.76, -2.33],
-    [0.40, 0.13, 0.05, 0.63, 0.76, -2.33],
-    [0.24, 0.035, 0.04, 0, 0.98, -1.58],
-  ]);
-
-  const sign = new BoxGeometry(0.48, 0.11, 0.16).translate(0, 1.56, -0.15);
-
+  const lights = makeStandardLights(W, L, 0.60, 0.70);
   return {
-    body,
-    details,
-    glass,
-    headlights,
-    taillights,
-    sign,
-    wheel: buildWheelGeometry(wheelR, wheelW, false),
+    body: buildLoftedBody(sections, W, L),
+    ...lights,
+    sign: new BoxGeometry(0.56, 0.16, 0.22).translate(0, 1.56, -0.18),
+    wheel: buildUVWheelGeometry(wheelR, wheelW),
     wheelRadius: wheelR,
     wheelWidth: wheelW,
-    halfTrack,
-    axleZs: axles,
+    halfTrack: 0.84,
+    axleZs: [-1.40, 1.40],
     dualRear: false,
   };
 }
 
-/* ------------------------------------------------------------ 2: SUV (4.84m) */
+/* ---------------------------------------------------------- 2: SUV (4.84m) */
 
-function buildSUV(includeStaticWheels: boolean): VehicleModelBundle {
+function buildSUV(): VehicleModelBundle {
   const W = 1.98;
+  const L = 4.84;
+  const hw = W * 0.5;
+  const sections: CrossSection[] = [
+    { z: -2.42, yBot: 0.36, yBelt: 1.04, yTop: 1.62, wBot: hw * 0.92, wBelt: hw * 0.97, wTop: hw * 0.84 },
+    { z: -2.18, yBot: 0.32, yBelt: 1.06, yTop: 1.74, wBot: hw * 0.96, wBelt: hw, wTop: hw * 0.84 },
+    { z: 0.56, yBot: 0.32, yBelt: 1.06, yTop: 1.74, wBot: hw * 0.96, wBelt: hw, wTop: hw * 0.84 },
+    { z: 1.18, yBot: 0.32, yBelt: 1.05, yTop: 1.05, wBot: hw * 0.96, wBelt: hw, wTop: hw * 0.95 },
+    { z: 2.15, yBot: 0.33, yBelt: 1.00, yTop: 1.00, wBot: hw * 0.94, wBelt: hw * 0.97, wTop: hw * 0.92 },
+    { z: 2.42, yBot: 0.36, yBelt: 0.92, yTop: 0.92, wBot: hw * 0.90, wBelt: hw * 0.94, wTop: hw * 0.89 },
+  ];
   const wheelR = 0.39;
   const wheelW = 0.25;
-  const halfTrack = 0.84;
-  const axles: [number, number] = [-1.43, 1.43];
-  const body = mergeColored([
-    {
-      geo: extrudeLowerBodyWithArches(
-        [
-          [-2.31, 0.30],
-          [-2.35, 1.06],
-          [1.06, 1.04],
-          [2.26, 0.92],
-          [2.37, 0.62],
-          [2.33, 0.30],
-        ],
-        0.30,
-        axles,
-        wheelR,
-        W - 0.02,
-        0.045,
-        0.03,
-      ),
-      color: '#ffffff',
-    },
-    {
-      geo: extrudeSideProfile(
-        [
-          [-2.16, 1.04],
-          [-1.96, 1.69],
-          [0.42, 1.69],
-          [1.08, 1.02],
-        ],
-        W * 0.85,
-        0.04,
-        0.03,
-      ),
-      color: '#ffffff',
-    },
-    { geo: new BoxGeometry(W * 0.76, 0.06, 0.18).translate(0, 1.70, -2.06), color: '#ffffff' },
-  ]);
-
-  const { details, glass } = splitDetailsAndGlass([
-    {
-      geo: extrudeSideProfile(
-        [
-          [-1.98, 1.10],
-          [-1.84, 1.59],
-          [0.37, 1.59],
-          [0.92, 1.10],
-        ],
-        W * 0.865,
-        0.0,
-        0.0,
-      ),
-      color: GLASS,
-    },
-    { geo: new BoxGeometry(W * 0.875, 0.48, 0.10).translate(0, 1.35, -0.15), color: TRIM },
-    { geo: new BoxGeometry(W * 0.875, 0.48, 0.12).translate(0, 1.35, -1.25), color: TRIM },
-    { geo: new BoxGeometry(W * 0.78, 0.03, 0.90).rotateX(0.75).translate(0, 1.38, 0.74), color: GLASS },
-    { geo: new BoxGeometry(W * 0.76, 0.03, 0.58).rotateX(-0.30).translate(0, 1.39, -2.07), color: GLASS },
-    // Narrow central underbody + mid-wheelbase rocker cladding (never overlaps wheel arches)
-    { geo: new BoxGeometry(1.24, 0.10, 4.54).translate(0, 0.27, 0), color: BUMPER_DARK },
-    { geo: new BoxGeometry(W + 0.01, 0.12, 1.82).translate(0, 0.31, 0), color: BUMPER_DARK },
-    { geo: new BoxGeometry(1.16, 0.12, 0.05).translate(0, 0.33, 2.38), color: HVAC },
-    { geo: new BoxGeometry(1.22, 0.12, 0.05).translate(0, 0.33, -2.37), color: HVAC },
-    // Bold SUV grille
-    { geo: new BoxGeometry(1.06, 0.28, 0.04).translate(0, 0.68, 2.38), color: TRIM },
-    { geo: new BoxGeometry(1.00, 0.04, 0.05).translate(0, 0.72, 2.385), color: CHROME },
-    // Twin roof rails
-    { geo: new BoxGeometry(0.055, 0.055, 2.10).translate(-0.62, 1.74, -0.78), color: TRIM },
-    { geo: new BoxGeometry(0.055, 0.055, 2.10).translate(0.62, 1.74, -0.78), color: TRIM },
-    makeSharkFin(1.74, -1.68),
-    ...makeDoorHandles(W * 0.49, 0.96, [0.20, -0.74]),
-    ...makeMirrors(W * 0.45, 1.12, 0.72),
-    ...makePlates(0.46, 2.40, 0.72, -2.39),
-    ...makeAxles(halfTrack, axles, wheelR, wheelW, false, includeStaticWheels),
-  ]);
-
-  const headlights = mergeLights([
-    [0.34, 0.12, 0.05, -0.70, 0.76, 2.36],
-    [0.34, 0.12, 0.05, 0.70, 0.76, 2.36],
-  ]);
-
-  const taillights = mergeLights([
-    [0.36, 0.18, 0.05, -0.72, 0.90, -2.37],
-    [0.36, 0.18, 0.05, 0.72, 0.90, -2.37],
-    [0.30, 0.04, 0.04, 0, 1.66, -2.14],
-  ]);
-
+  const lights = makeStandardLights(W, L, 0.72, 0.82);
   return {
-    body,
-    details,
-    glass,
-    headlights,
-    taillights,
-    wheel: buildWheelGeometry(wheelR, wheelW, false),
+    body: buildLoftedBody(sections, W, L),
+    ...lights,
+    wheel: buildUVWheelGeometry(wheelR, wheelW),
     wheelRadius: wheelR,
     wheelWidth: wheelW,
-    halfTrack,
-    axleZs: axles,
+    halfTrack: 0.88,
+    axleZs: [-1.44, 1.44],
     dualRear: false,
   };
 }
 
-/* --------------------------------------------------- 3: Pickup Truck (5.52m) */
+/* ---------------------------------------------------------- 3: Pickup (5.52m) */
 
-function buildPickup(includeStaticWheels: boolean): VehicleModelBundle {
+function buildPickup(): VehicleModelBundle {
   const W = 2.02;
-  const wheelR = 0.42;
-  const wheelW = 0.27;
-  const halfTrack = 0.85;
-  const axles: [number, number] = [-1.65, 1.72];
-  const body = mergeColored([
-    {
-      geo: extrudeLowerBodyWithArches(
-        [
-          [-2.68, 0.34],
-          [-2.71, 1.18],
-          [1.22, 1.18],
-          [2.56, 1.10],
-          [2.70, 0.78],
-          [2.67, 0.34],
-        ],
-        0.34,
-        axles,
-        wheelR,
-        W - 0.02,
-      ),
-      color: '#ffffff',
-    },
-    {
-      geo: extrudeSideProfile(
-        [
-          [-0.62, 1.16],
-          [-0.54, 1.81],
-          [0.72, 1.81],
-          [1.24, 1.16],
-        ],
-        W * 0.87,
-        0.035,
-        0.025,
-      ),
-      color: '#ffffff',
-    },
-  ]);
-
-  const { details, glass } = splitDetailsAndGlass([
-    {
-      geo: extrudeSideProfile(
-        [
-          [-0.50, 1.22],
-          [-0.46, 1.71],
-          [0.66, 1.71],
-          [1.10, 1.22],
-        ],
-        W * 0.885,
-        0.0,
-        0.0,
-      ),
-      color: GLASS,
-    },
-    { geo: new BoxGeometry(W * 0.895, 0.46, 0.10).translate(0, 1.46, 0.18), color: TRIM },
-    { geo: new BoxGeometry(W * 0.80, 0.03, 0.76).rotateX(0.66).translate(0, 1.50, 0.96), color: GLASS },
-    { geo: new BoxGeometry(W * 0.76, 0.42, 0.04).translate(0, 1.47, -0.58), color: GLASS },
-    { geo: new BoxGeometry(W - 0.34, 0.10, 1.88).translate(0, 1.17, -1.64), color: BEDLINER },
-    { geo: new BoxGeometry(W - 0.18, 0.04, 1.94).translate(0, 1.22, -1.64), color: TRIM },
-    // Heavy truck bumpers, mid-wheelbase side steps & narrow central frame rails
-    { geo: new BoxGeometry(W + 0.04, 0.18, 0.12).translate(0, 0.42, 2.70), color: BUMPER_DARK },
-    { geo: new BoxGeometry(W + 0.04, 0.18, 0.12).translate(0, 0.42, -2.69), color: BUMPER_DARK },
-    { geo: new BoxGeometry(W + 0.06, 0.05, 1.95).translate(0, 0.34, 0.06), color: TRIM },
-    { geo: new BoxGeometry(1.22, 0.12, 5.10).translate(0, 0.30, 0), color: TRIM },
-    // Bold pickup grille with horizontal slats
-    { geo: new BoxGeometry(1.18, 0.38, 0.05).translate(0, 0.80, 2.71), color: TRIM },
-    { geo: new BoxGeometry(1.10, 0.05, 0.06).translate(0, 0.88, 2.715), color: CHROME },
-    { geo: new BoxGeometry(1.10, 0.05, 0.06).translate(0, 0.74, 2.715), color: CHROME },
-    makeSharkFin(1.85, -0.35),
-    ...makeDoorHandles(W * 0.495, 1.08, [0.55, -0.18]),
-    ...makeMirrors(W * 0.46, 1.26, 0.90, true),
-    ...makePlates(0.45, 2.765, 0.50, -2.755),
-    ...makeAxles(halfTrack, axles, wheelR, wheelW, false, includeStaticWheels),
-  ]);
-
-  const headlights = mergeLights([
-    [0.32, 0.18, 0.05, -0.78, 0.86, 2.69],
-    [0.32, 0.18, 0.05, 0.78, 0.86, 2.69],
-  ]);
-
-  const taillights = mergeLights([
-    [0.16, 0.30, 0.05, -0.88, 0.94, -2.72],
-    [0.16, 0.30, 0.05, 0.88, 0.94, -2.72],
-    [0.28, 0.045, 0.04, 0, 1.80, -0.60],
-  ]);
-
-  return {
-    body,
-    details,
-    glass,
-    headlights,
-    taillights,
-    wheel: buildWheelGeometry(wheelR, wheelW, false),
-    wheelRadius: wheelR,
-    wheelWidth: wheelW,
-    halfTrack,
-    axleZs: axles,
-    dualRear: false,
-  };
-}
-
-/* --------------------------------------------------- 4: Delivery Van (5.48m) */
-
-function buildVan(includeStaticWheels: boolean): VehicleModelBundle {
-  const W = 2.08;
-  const wheelR = 0.38;
-  const wheelW = 0.25;
-  const halfTrack = 0.87;
-  const axles: [number, number] = [-1.64, 1.68];
-  const body = mergeColored([
-    {
-      geo: extrudeLowerBodyWithArches(
-        [
-          [-2.66, 0.28],
-          [-2.69, 2.26],
-          [-2.52, 2.36],
-          [1.06, 2.36],
-          [1.42, 2.26],
-          [1.96, 1.32],
-          [2.56, 1.12],
-          [2.68, 0.68],
-          [2.64, 0.28],
-        ],
-        0.28,
-        axles,
-        wheelR,
-        W - 0.02,
-      ),
-      color: '#ffffff',
-    },
-  ]);
-
-  const { details, glass } = splitDetailsAndGlass([
-    { geo: new BoxGeometry(W * 0.84, 0.03, 1.06).rotateX(0.95).translate(0, 1.82, 1.66), color: GLASS },
-    {
-      geo: extrudeSideProfile(
-        [
-          [0.98, 1.28],
-          [1.02, 2.02],
-          [1.44, 2.02],
-          [1.82, 1.28],
-        ],
-        W + 0.01,
-        0.0,
-        0.0,
-      ),
-      color: GLASS,
-    },
-    // Narrow central underbody + mid-wheelbase side molding (never clips wheels)
-    { geo: new BoxGeometry(1.26, 0.12, 5.18).translate(0, 0.28, 0), color: BUMPER_DARK },
-    { geo: new BoxGeometry(W + 0.01, 0.12, 2.20).translate(0, 0.33, 0.02), color: BUMPER_DARK },
-    { geo: new BoxGeometry(W + 0.015, 0.07, 3.60).translate(0, 0.86, -0.82), color: TRIM },
-    { geo: new BoxGeometry(0.03, 1.65, 0.03).translate(0, 1.42, -2.725), color: TRIM },
-    { geo: new BoxGeometry(1.18, 0.30, 0.04).translate(0, 0.72, 2.69), color: TRIM },
-    { geo: new BoxGeometry(W - 0.02, 0.18, 0.08).translate(0, 0.36, 2.67), color: BUMPER_DARK },
-    { geo: new BoxGeometry(W - 0.02, 0.18, 0.08).translate(0, 0.36, -2.70), color: BUMPER_DARK },
-    ...makeDoorHandles(W * 0.495, 1.18, [1.22]),
-    ...makeMirrors(W * 0.49, 1.38, 1.56, true),
-    ...makePlates(0.46, 2.715, 0.56, -2.745),
-    ...makeAxles(halfTrack, axles, wheelR, wheelW, false, includeStaticWheels),
-  ]);
-
-  const headlights = mergeLights([
-    [0.28, 0.18, 0.05, -0.78, 0.78, 2.67],
-    [0.28, 0.18, 0.05, 0.78, 0.78, 2.67],
-  ]);
-
-  const taillights = mergeLights([
-    [0.14, 0.44, 0.05, -0.92, 0.92, -2.72],
-    [0.14, 0.44, 0.05, 0.92, 0.92, -2.72],
-    [0.32, 0.05, 0.04, 0, 2.28, -2.70],
-  ]);
-
-  return {
-    body,
-    details,
-    glass,
-    headlights,
-    taillights,
-    wheel: buildWheelGeometry(wheelR, wheelW, false),
-    wheelRadius: wheelR,
-    wheelWidth: wheelW,
-    halfTrack,
-    axleZs: axles,
-    dualRear: false,
-  };
-}
-
-/* ---------------------------------------------------- 5: City Bus (11.40m) */
-
-function buildBus(includeStaticWheels: boolean): VehicleModelBundle {
-  const W = 2.55;
-  const wheelR = 0.50;
-  const wheelW = 0.30;
-  const halfTrack = 1.06;
-  const axles: [number, number] = [-3.15, 3.25];
-  const body = mergeColored([
-    {
-      geo: extrudeLowerBodyWithArches(
-        [
-          [-5.62, 0.26],
-          [-5.66, 2.94],
-          [-5.48, 3.04],
-          [5.40, 3.04],
-          [5.64, 2.86],
-          [5.66, 0.36],
-          [5.52, 0.24],
-        ],
-        0.26,
-        axles,
-        wheelR,
-        W - 0.02,
-        0.04,
-        0.04,
-      ),
-      color: '#ffffff',
-    },
-  ]);
-
-  const detailsParts: ColoredPart[] = [
-    { geo: new BoxGeometry(W - 0.20, 0.05, 10.6).translate(0, 3.07, -0.05), color: BUS_ROOF },
-    { geo: new BoxGeometry(1.70, 0.22, 2.30).translate(0, 3.16, 1.2), color: HVAC },
-    { geo: new BoxGeometry(1.70, 0.22, 2.30).translate(0, 3.16, -2.3), color: HVAC },
-    // Narrow underbody + mid-wheelbase dark skirt (never clips bus tires)
-    { geo: new BoxGeometry(1.42, 0.16, 11.0).translate(0, 0.28, 0), color: BUMPER_DARK },
-    { geo: new BoxGeometry(W + 0.01, 0.18, 5.00).translate(0, 0.30, 0.05), color: BUMPER_DARK },
-    { geo: new BoxGeometry(W + 0.04, 0.22, 0.14).translate(0, 0.42, 5.66), color: BUMPER_DARK },
-    { geo: new BoxGeometry(W + 0.04, 0.22, 0.14).translate(0, 0.42, -5.66), color: BUMPER_DARK },
-    { geo: new BoxGeometry(2.26, 1.48, 0.04).translate(0, 1.72, 5.69), color: GLASS },
-    { geo: new BoxGeometry(1.96, 0.90, 0.04).translate(0, 2.15, -5.69), color: GLASS },
-    { geo: new BoxGeometry(W + 0.02, 1.05, 9.95).translate(0, 2.02, -0.10), color: GLASS },
-    ...[-4.3, -2.55, -0.80, 0.95, 2.70, 4.35].map((z) => ({
-      geo: new BoxGeometry(W + 0.03, 1.08, 0.13).translate(0, 2.02, z),
-      color: TRIM,
-    })),
-    { geo: new BoxGeometry(0.05, 2.18, 1.15).translate(-W / 2 - 0.015, 1.42, 4.35), color: TRIM },
-    { geo: new BoxGeometry(0.05, 2.02, 0.98).translate(-W / 2 - 0.015, 1.45, 4.35), color: GLASS },
-    { geo: new BoxGeometry(0.05, 2.18, 1.15).translate(-W / 2 - 0.015, 1.42, -0.15), color: TRIM },
-    { geo: new BoxGeometry(0.05, 2.02, 0.98).translate(-W / 2 - 0.015, 1.45, -0.15), color: GLASS },
-    { geo: new BoxGeometry(1.30, 0.24, 0.04).translate(0, 0.70, 5.70), color: TRIM },
-    ...makeMirrors(W * 0.49, 1.92, 5.72, true),
-    ...makePlates(0.54, 5.735, 0.62, -5.735),
-    ...makeAxles(halfTrack, axles, wheelR, wheelW, true, includeStaticWheels),
+  const L = 5.52;
+  const hw = W * 0.5;
+  const sections: CrossSection[] = [
+    { z: -2.76, yBot: 0.38, yBelt: 1.12, yTop: 1.12, wBot: hw * 0.92, wBelt: hw * 0.97, wTop: hw * 0.95 },
+    { z: -0.58, yBot: 0.35, yBelt: 1.12, yTop: 1.12, wBot: hw * 0.96, wBelt: hw, wTop: hw * 0.96 },
+    { z: -0.44, yBot: 0.35, yBelt: 1.12, yTop: 1.84, wBot: hw * 0.96, wBelt: hw, wTop: hw * 0.83 },
+    { z: 0.72, yBot: 0.35, yBelt: 1.12, yTop: 1.84, wBot: hw * 0.96, wBelt: hw, wTop: hw * 0.83 },
+    { z: 1.32, yBot: 0.35, yBelt: 1.12, yTop: 1.12, wBot: hw * 0.96, wBelt: hw, wTop: hw * 0.96 },
+    { z: 2.48, yBot: 0.36, yBelt: 1.08, yTop: 1.08, wBot: hw * 0.94, wBelt: hw * 0.97, wTop: hw * 0.93 },
+    { z: 2.76, yBot: 0.40, yBelt: 1.00, yTop: 1.00, wBot: hw * 0.90, wBelt: hw * 0.94, wTop: hw * 0.90 },
   ];
-
-  const headlights = mergeLights([
-    [0.34, 0.14, 0.05, -0.94, 0.72, 5.69],
-    [0.34, 0.14, 0.05, 0.94, 0.72, 5.69],
-  ]);
-
-  const taillights = mergeLights([
-    [0.18, 0.42, 0.05, -1.04, 0.92, -5.69],
-    [0.18, 0.42, 0.05, 1.04, 0.92, -5.69],
-    [0.44, 0.06, 0.04, 0, 2.86, -5.68],
-  ]);
-
-  const sign = new BoxGeometry(1.48, 0.22, 0.04).translate(0, 2.66, 5.68);
-
-  const { details, glass } = splitDetailsAndGlass(detailsParts);
-
+  const wheelR = 0.42;
+  const wheelW = 0.26;
+  const lights = makeStandardLights(W, L, 0.78, 0.84);
   return {
-    body,
-    details,
-    glass,
-    headlights,
-    taillights,
-    sign,
-    wheel: buildWheelGeometry(wheelR, wheelW, false),
-    wheelDual: buildWheelGeometry(wheelR, wheelW, true),
+    body: buildLoftedBody(sections, W, L),
+    ...lights,
+    wheel: buildUVWheelGeometry(wheelR, wheelW),
     wheelRadius: wheelR,
     wheelWidth: wheelW,
-    halfTrack,
-    axleZs: axles,
+    halfTrack: 0.89,
+    axleZs: [-1.66, 1.72],
+    dualRear: false,
+  };
+}
+
+/* ---------------------------------------------------------- 4: Delivery Van (5.48m) */
+
+function buildVan(): VehicleModelBundle {
+  const W = 2.08;
+  const L = 5.48;
+  const hw = W * 0.5;
+  const sections: CrossSection[] = [
+    { z: -2.74, yBot: 0.36, yBelt: 1.24, yTop: 2.34, wBot: hw * 0.94, wBelt: hw * 0.98, wTop: hw * 0.90 },
+    { z: -2.55, yBot: 0.34, yBelt: 1.24, yTop: 2.40, wBot: hw * 0.96, wBelt: hw, wTop: hw * 0.90 },
+    { z: 1.35, yBot: 0.34, yBelt: 1.24, yTop: 2.40, wBot: hw * 0.96, wBelt: hw, wTop: hw * 0.88 },
+    { z: 2.10, yBot: 0.34, yBelt: 1.22, yTop: 1.22, wBot: hw * 0.96, wBelt: hw * 0.98, wTop: hw * 0.93 },
+    { z: 2.74, yBot: 0.36, yBelt: 1.08, yTop: 1.08, wBot: hw * 0.90, wBelt: hw * 0.94, wTop: hw * 0.88 },
+  ];
+  const wheelR = 0.38;
+  const wheelW = 0.24;
+  const lights = makeStandardLights(W, L, 0.80, 0.88);
+  return {
+    body: buildLoftedBody(sections, W, L),
+    ...lights,
+    wheel: buildUVWheelGeometry(wheelR, wheelW),
+    wheelRadius: wheelR,
+    wheelWidth: wheelW,
+    halfTrack: 0.92,
+    axleZs: [-1.64, 1.64],
+    dualRear: false,
+  };
+}
+
+/* ---------------------------------------------------------- 5: City Bus (11.4m) */
+
+function buildBus(): VehicleModelBundle {
+  const W = 2.55;
+  const L = 11.4;
+  const hw = W * 0.5;
+  const sections: CrossSection[] = [
+    { z: -5.70, yBot: 0.42, yBelt: 1.48, yTop: 3.04, wBot: hw * 0.96, wBelt: hw * 0.98, wTop: hw * 0.94 },
+    { z: -5.45, yBot: 0.40, yBelt: 1.48, yTop: 3.12, wBot: hw * 0.98, wBelt: hw, wTop: hw * 0.95 },
+    { z: 5.10, yBot: 0.40, yBelt: 1.48, yTop: 3.12, wBot: hw * 0.98, wBelt: hw, wTop: hw * 0.95 },
+    { z: 5.55, yBot: 0.40, yBelt: 1.46, yTop: 2.98, wBot: hw * 0.96, wBelt: hw * 0.98, wTop: hw * 0.92 },
+    { z: 5.70, yBot: 0.42, yBelt: 1.42, yTop: 2.86, wBot: hw * 0.94, wBelt: hw * 0.96, wTop: hw * 0.90 },
+  ];
+  const wheelR = 0.50;
+  const wheelW = 0.28;
+  const lights = makeStandardLights(W, L, 0.96, 1.06);
+  return {
+    body: buildLoftedBody(sections, W, L),
+    ...lights,
+    wheel: buildUVWheelGeometry(wheelR, wheelW, false),
+    wheelDual: buildUVWheelGeometry(wheelR, wheelW, true),
+    wheelRadius: wheelR,
+    wheelWidth: wheelW,
+    halfTrack: 1.14,
+    axleZs: [-3.20, 3.65],
     dualRear: true,
   };
 }
 
-/* --------------------------------------------------- 6: Police Cruiser (4.78m) */
+/* ---------------------------------------------------------- 6: Police Cruiser (4.78m) */
 
-function buildPolice(includeStaticWheels: boolean): VehicleModelBundle {
+function buildPolice(): VehicleModelBundle {
   const W = 1.88;
+  const L = 4.78;
+  const hw = W * 0.5;
+  const sections: CrossSection[] = [
+    { z: -2.39, yBot: 0.30, yBelt: 0.92, yTop: 0.92, wBot: hw * 0.90, wBelt: hw * 0.95, wTop: hw * 0.92 },
+    { z: -1.82, yBot: 0.25, yBelt: 0.96, yTop: 0.96, wBot: hw * 0.96, wBelt: hw, wTop: hw * 0.96 },
+    { z: -1.14, yBot: 0.25, yBelt: 0.96, yTop: 1.48, wBot: hw * 0.96, wBelt: hw, wTop: hw * 0.79 },
+    { z: 0.38, yBot: 0.25, yBelt: 0.96, yTop: 1.48, wBot: hw * 0.96, wBelt: hw, wTop: hw * 0.79 },
+    { z: 1.08, yBot: 0.25, yBelt: 0.94, yTop: 0.94, wBot: hw * 0.96, wBelt: hw, wTop: hw * 0.95 },
+    { z: 2.12, yBot: 0.26, yBelt: 0.86, yTop: 0.86, wBot: hw * 0.94, wBelt: hw * 0.96, wTop: hw * 0.91 },
+    { z: 2.39, yBot: 0.30, yBelt: 0.78, yTop: 0.78, wBot: hw * 0.88, wBelt: hw * 0.92, wTop: hw * 0.88 },
+  ];
   const wheelR = 0.34;
   const wheelW = 0.23;
-  const halfTrack = 0.81;
-  const axles: [number, number] = [-1.42, 1.42];
-  const CRUISER_DARK = '#151922';
-
-  // Crisp two-tone patrol doors & roof cap (tinted pure/polar white on body material)
-  const body = mergeColored([
-    { geo: new BoxGeometry(W - 0.005, 0.56, 1.72).translate(0, 0.64, -0.02), color: '#ffffff' },
-    { geo: new BoxGeometry(W * 0.78, 0.06, 1.18).translate(0, 1.42, -0.32), color: '#ffffff' },
-  ]);
-
-  const { details, glass } = splitDetailsAndGlass([
-    {
-      geo: extrudeLowerBodyWithArches(
-        [
-          [-2.30, 0.25],
-          [-2.34, 0.90],
-          [-1.60, 0.96],
-          [0.95, 0.94],
-          [2.22, 0.74],
-          [2.35, 0.50],
-          [2.31, 0.23],
-        ],
-        0.24,
-        axles,
-        wheelR,
-        W - 0.04,
-      ),
-      color: CRUISER_DARK,
-    },
-    {
-      geo: extrudeSideProfile(
-        [
-          [-1.56, 0.92],
-          [-0.98, 1.42],
-          [0.34, 1.42],
-          [0.95, 0.92],
-        ],
-        W * 0.82,
-        0.035,
-        0.025,
-      ),
-      color: CRUISER_DARK,
-    },
-    {
-      geo: extrudeSideProfile(
-        [
-          [-1.38, 0.97],
-          [-0.94, 1.35],
-          [0.30, 1.35],
-          [0.82, 0.97],
-        ],
-        W * 0.84,
-        0.0,
-        0.0,
-      ),
-      color: GLASS,
-    },
-    { geo: new BoxGeometry(W * 0.85, 0.36, 0.09).translate(0, 1.15, -0.20), color: TRIM },
-    { geo: new BoxGeometry(W * 0.77, 0.03, 0.78).rotateX(0.68).translate(0, 1.19, 0.63), color: GLASS },
-    { geo: new BoxGeometry(W * 0.75, 0.03, 0.72).rotateX(-0.67).translate(0, 1.19, -1.25), color: GLASS },
-    // Narrow underbody + mid sill
-    { geo: new BoxGeometry(1.20, 0.08, 4.44).translate(0, 0.21, 0), color: TRIM },
-    // Heavy front interceptor push-bar / bullbar
-    { geo: new BoxGeometry(0.06, 0.42, 0.08).translate(-0.42, 0.50, 2.40), color: BUMPER_DARK },
-    { geo: new BoxGeometry(0.06, 0.42, 0.08).translate(0.42, 0.50, 2.40), color: BUMPER_DARK },
-    { geo: new BoxGeometry(0.92, 0.055, 0.06).translate(0, 0.64, 2.41), color: BUMPER_DARK },
-    { geo: new BoxGeometry(0.92, 0.055, 0.06).translate(0, 0.46, 2.41), color: BUMPER_DARK },
-    { geo: new BoxGeometry(0.94, 0.20, 0.04).translate(0, 0.54, 2.36), color: TRIM },
-    // A-pillar patrol spotlights
-    { geo: new CylinderGeometry(0.065, 0.055, 0.10, 10).rotateX(Math.PI / 2).translate(-0.78, 1.06, 0.68), color: TRIM },
-    { geo: new CylinderGeometry(0.052, 0.052, 0.02, 10).rotateX(Math.PI / 2).translate(-0.78, 1.06, 0.735), color: '#f2f6ff' },
-    { geo: new CylinderGeometry(0.065, 0.055, 0.10, 10).rotateX(Math.PI / 2).translate(0.78, 1.06, 0.68), color: TRIM },
-    { geo: new CylinderGeometry(0.052, 0.052, 0.02, 10).rotateX(Math.PI / 2).translate(0.78, 1.06, 0.735), color: '#f2f6ff' },
-    // Roof lightbar mounting bridge & center strobe core
-    { geo: new BoxGeometry(1.16, 0.04, 0.22).translate(0, 1.465, -0.08), color: TRIM },
-    { geo: new BoxGeometry(0.18, 0.09, 0.18).translate(0, 1.52, -0.08), color: '#d8dee6' },
-    // Badge & patrol unit side accent
-    { geo: new BoxGeometry(0.02, 0.14, 0.22).translate(-W * 0.502, 0.72, 0.12), color: '#d4a634' },
-    { geo: new BoxGeometry(0.02, 0.14, 0.22).translate(W * 0.502, 0.72, 0.12), color: '#d4a634' },
-    // Rear deck spoiler & exhausts
-    { geo: new BoxGeometry(1.48, 0.05, 0.14).translate(0, 0.99, -2.24), color: TRIM },
-    { geo: new BoxGeometry(1.72, 0.14, 0.05).translate(0, 0.29, -2.36), color: BUMPER_DARK },
-    { geo: new CylinderGeometry(0.04, 0.04, 0.08, 8).rotateX(Math.PI / 2).translate(-0.56, 0.24, -2.38), color: CHROME },
-    { geo: new CylinderGeometry(0.04, 0.04, 0.08, 8).rotateX(Math.PI / 2).translate(0.56, 0.24, -2.38), color: CHROME },
-    makeSharkFin(1.47, -0.82),
-    ...makeDoorHandles(W * 0.502, 0.85, [0.16, -0.72]),
-    ...makeMirrors(W * 0.45, 0.98, 0.62),
-    ...makePlates(0.35, 2.385, 0.56, -2.38),
-    ...makeAxles(halfTrack, axles, wheelR, wheelW, false, includeStaticWheels),
-  ]);
-
-  const headlights = mergeLights([
-    [0.32, 0.11, 0.05, -0.66, 0.62, 2.35],
-    [0.32, 0.11, 0.05, 0.66, 0.62, 2.35],
-  ]);
-
-  const taillights = mergeLights([
-    [0.42, 0.13, 0.05, -0.64, 0.76, -2.36],
-    [0.42, 0.13, 0.05, 0.64, 0.76, -2.36],
-    [0.24, 0.035, 0.04, 0, 0.98, -1.60],
-  ]);
-
-  const lightbarRed = mergeLights([
-    [0.46, 0.095, 0.19, -0.34, 1.52, -0.08],
-    [0.18, 0.05, 0.05, 0.28, 1.30, -1.04],
-  ]);
-
-  const lightbarBlue = mergeLights([
-    [0.46, 0.095, 0.19, 0.34, 1.52, -0.08],
-    [0.18, 0.05, 0.05, -0.28, 1.30, -1.04],
-  ]);
-
+  const lights = makeStandardLights(W, L, 0.60, 0.70);
   return {
-    body,
-    details,
-    glass,
-    headlights,
-    taillights,
-    lightbarRed,
-    lightbarBlue,
-    wheel: buildWheelGeometry(wheelR, wheelW, false),
+    body: buildLoftedBody(sections, W, L),
+    ...lights,
+    lightbarRed: new BoxGeometry(0.46, 0.11, 0.22).translate(-0.26, 1.54, -0.18),
+    lightbarBlue: new BoxGeometry(0.46, 0.11, 0.22).translate(0.26, 1.54, -0.18),
+    wheel: buildUVWheelGeometry(wheelR, wheelW),
     wheelRadius: wheelR,
     wheelWidth: wheelW,
-    halfTrack,
-    axleZs: axles,
+    halfTrack: 0.85,
+    axleZs: [-1.42, 1.42],
     dualRear: false,
   };
 }
 
-/* ----------------------------------------------- 7: Pizza Delivery Car (4.28m) */
+/* ---------------------------------------------------------- 7: Pizza Delivery (4.28m) */
 
-function buildPizzaCar(includeStaticWheels: boolean): VehicleModelBundle {
+function buildPizzaCar(): VehicleModelBundle {
   const W = 1.78;
-  const wheelR = 0.30;
-  const wheelW = 0.21;
-  const halfTrack = 0.77;
-  const axles: [number, number] = [-1.28, 1.28];
-
-  const body = mergeColored([
-    {
-      geo: extrudeLowerBodyWithArches(
-        [
-          [-2.04, 0.22],
-          [-2.09, 0.88],
-          [0.86, 0.88],
-          [1.96, 0.68],
-          [2.10, 0.46],
-          [2.06, 0.21],
-        ],
-        0.22,
-        axles,
-        wheelR,
-        W - 0.02,
-      ),
-      color: '#ffffff',
-    },
-    {
-      geo: extrudeSideProfile(
-        [
-          [-1.96, 0.86],
-          [-1.58, 1.40],
-          [0.24, 1.40],
-          [0.88, 0.86],
-        ],
-        W * 0.84,
-        0.035,
-        0.025,
-      ),
-      color: '#ffffff',
-    },
-  ]);
-
-  const { details, glass } = splitDetailsAndGlass([
-    {
-      geo: extrudeSideProfile(
-        [
-          [-1.76, 0.92],
-          [-1.48, 1.33],
-          [0.18, 1.33],
-          [0.74, 0.92],
-        ],
-        W * 0.855,
-        0.0,
-        0.0,
-      ),
-      color: GLASS,
-    },
-    { geo: new BoxGeometry(W * 0.865, 0.36, 0.09).translate(0, 1.13, -0.26), color: TRIM },
-    { geo: new BoxGeometry(W * 0.76, 0.03, 0.72).rotateX(0.68).translate(0, 1.15, 0.56), color: GLASS },
-    { geo: new BoxGeometry(W * 0.74, 0.03, 0.54).rotateX(-0.74).translate(0, 1.16, -1.78), color: GLASS },
-    // Delivery cream-gold side stripe between wheel arches + narrow underbody
-    { geo: new BoxGeometry(W + 0.01, 0.07, 1.66).translate(0, 0.56, 0), color: '#f3ebd8' },
-    { geo: new BoxGeometry(W + 0.012, 0.03, 1.66).translate(0, 0.50, 0), color: '#2b7a3d' },
-    { geo: new BoxGeometry(1.12, 0.08, 3.92).translate(0, 0.19, 0), color: TRIM },
-    { geo: new BoxGeometry(W - 0.02, 0.06, 1.62).translate(0, 0.22, 0), color: TRIM },
-    // Front grille + rear bumper + hatch spoiler
-    { geo: new BoxGeometry(0.88, 0.18, 0.04).translate(0, 0.49, 2.11), color: TRIM },
-    { geo: new BoxGeometry(1.56, 0.13, 0.05).translate(0, 0.27, -2.10), color: BUMPER_DARK },
-    { geo: new BoxGeometry(1.38, 0.05, 0.18).translate(0, 1.42, -1.68), color: TRIM },
-    // Magnetic black roof base for Pizza Topper
-    { geo: new BoxGeometry(0.62, 0.045, 0.34).translate(0, 1.44, -0.08), color: TRIM },
-    ...makeDoorHandles(W * 0.49, 0.80, [0.10, -0.68]),
-    ...makeMirrors(W * 0.44, 0.93, 0.52),
-    ...makePlates(0.33, 2.125, 0.50, -2.12),
-    ...makeAxles(halfTrack, axles, wheelR, wheelW, false, includeStaticWheels),
-  ]);
-
-  const headlights = mergeLights([
-    [0.28, 0.11, 0.05, -0.60, 0.56, 2.09],
-    [0.28, 0.11, 0.05, 0.60, 0.56, 2.09],
-  ]);
-
-  const taillights = mergeLights([
-    [0.34, 0.13, 0.05, -0.58, 0.72, -2.10],
-    [0.34, 0.13, 0.05, 0.58, 0.72, -2.10],
-    [0.22, 0.035, 0.04, 0, 1.40, -1.78],
-  ]);
-
-  // Glowing wedge-like Pizza Delivery Topper
-  const sign = mergeLights([
-    [0.54, 0.15, 0.26, 0, 1.535, -0.08],
-    [0.44, 0.07, 0.16, 0, 1.63, -0.08],
-  ]);
-
+  const L = 4.28;
+  const hw = W * 0.5;
+  const sections: CrossSection[] = [
+    { z: -2.14, yBot: 0.28, yBelt: 0.90, yTop: 1.32, wBot: hw * 0.90, wBelt: hw * 0.95, wTop: hw * 0.82 },
+    { z: -1.78, yBot: 0.24, yBelt: 0.92, yTop: 1.48, wBot: hw * 0.96, wBelt: hw, wTop: hw * 0.80 },
+    { z: 0.34, yBot: 0.24, yBelt: 0.92, yTop: 1.48, wBot: hw * 0.96, wBelt: hw, wTop: hw * 0.80 },
+    { z: 0.98, yBot: 0.24, yBelt: 0.90, yTop: 0.90, wBot: hw * 0.96, wBelt: hw, wTop: hw * 0.95 },
+    { z: 1.90, yBot: 0.25, yBelt: 0.82, yTop: 0.82, wBot: hw * 0.94, wBelt: hw * 0.96, wTop: hw * 0.91 },
+    { z: 2.14, yBot: 0.28, yBelt: 0.74, yTop: 0.74, wBot: hw * 0.88, wBelt: hw * 0.92, wTop: hw * 0.88 },
+  ];
+  const wheelR = 0.32;
+  const wheelW = 0.20;
+  const lights = makeStandardLights(W, L, 0.56, 0.68);
   return {
-    body,
-    details,
-    glass,
-    headlights,
-    taillights,
-    sign,
-    wheel: buildWheelGeometry(wheelR, wheelW, false),
+    body: buildLoftedBody(sections, W, L),
+    ...lights,
+    sign: new BoxGeometry(0.58, 0.22, 0.32).translate(0, 1.59, -0.22),
+    wheel: buildUVWheelGeometry(wheelR, wheelW),
     wheelRadius: wheelR,
     wheelWidth: wheelW,
-    halfTrack,
-    axleZs: axles,
+    halfTrack: 0.80,
+    axleZs: [-1.28, 1.28],
     dualRear: false,
   };
 }
 
-export function createVehicleBundles(includeStaticWheels = true): VehicleModelBundle[] {
+export function createVehicleBundles(): VehicleModelBundle[] {
   return [
-    buildSedan(includeStaticWheels),
-    buildTaxi(includeStaticWheels),
-    buildSUV(includeStaticWheels),
-    buildPickup(includeStaticWheels),
-    buildVan(includeStaticWheels),
-    buildBus(includeStaticWheels),
-    buildPolice(includeStaticWheels),
-    buildPizzaCar(includeStaticWheels),
+    buildSedan(),
+    buildTaxi(),
+    buildSUV(),
+    buildPickup(),
+    buildVan(),
+    buildBus(),
+    buildPolice(),
+    buildPizzaCar(),
   ];
 }
 

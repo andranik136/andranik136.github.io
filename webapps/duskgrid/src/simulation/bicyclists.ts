@@ -17,6 +17,7 @@ import {
   Vector3,
 } from 'three';
 import { BIKE_LANE_OFFSET, JUNCTION_CLEAR } from '../config';
+import { CullVolume, ZERO_MATRIX } from '../core/culling';
 import { damp } from '../core/math';
 import { RNG } from '../core/rng';
 import { City } from '../generator/city';
@@ -464,6 +465,15 @@ export class Bicyclists {
     return best;
   }
 
+  setAmbientMode(enabled: boolean): void {
+    const cast = !enabled;
+    this.frames.castShadow = cast;
+    this.riders.castShadow = cast;
+    this.helmets.castShadow = cast;
+    this.wheels.castShadow = cast;
+    this.legs.castShadow = cast;
+  }
+
   update(
     dt: number,
     time: number,
@@ -471,6 +481,7 @@ export class Bicyclists {
     signals: SignalSystem,
     traffic?: Traffic,
     pedestrians?: Pedestrians,
+    cull?: CullVolume,
   ): void {
     if (this.count === 0) return;
 
@@ -531,15 +542,28 @@ export class Bicyclists {
       }
     }
 
-    this.writeInstances(atmo);
+    this.writeInstances(atmo, cull);
   }
 
-  private writeInstances(atmo: AtmosphereState): void {
+  private writeInstances(atmo: AtmosphereState, cull?: CullVolume): void {
     this.headMat.color.setRGB(1, 0.96, 0.86).multiplyScalar(0.4 + atmo.headlights * 1.5);
     this.tailMat.color.setRGB(1.0, 0.08, 0.05).multiplyScalar(0.55 + atmo.night * 1.45);
+    const maxDistSq = 135 * 135;
 
     for (let i = 0; i < this.cyclists.length; i++) {
       const c = this.cyclists[i];
+      if (cull && !cull.isVisible(c.x, c.y + 0.9, c.z, 3.5, maxDistSq)) {
+        this.frames.setMatrixAt(i, ZERO_MATRIX);
+        this.riders.setMatrixAt(i, ZERO_MATRIX);
+        this.helmets.setMatrixAt(i, ZERO_MATRIX);
+        this.heads.setMatrixAt(i, ZERO_MATRIX);
+        this.tails.setMatrixAt(i, ZERO_MATRIX);
+        this.wheels.setMatrixAt(i * 2, ZERO_MATRIX);
+        this.wheels.setMatrixAt(i * 2 + 1, ZERO_MATRIX);
+        this.legs.setMatrixAt(i * 2, ZERO_MATRIX);
+        this.legs.setMatrixAt(i * 2 + 1, ZERO_MATRIX);
+        continue;
+      }
       _e.set(c.pitch, c.yaw, c.lean, 'YXZ');
       _q.setFromEuler(_e);
       _p.set(c.x, c.y, c.z);

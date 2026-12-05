@@ -60,6 +60,7 @@ export class City {
   private readonly neonMat: MeshBasicMaterial;
   private readonly beaconMat: MeshBasicMaterial;
   private readonly billboardMats: MeshBasicMaterial[] = [];
+  private clockFaceMat: MeshBasicMaterial | null = null;
   private readonly textures: Texture[] = [];
 
   constructor(readonly settings: CitySettings) {
@@ -120,8 +121,9 @@ export class City {
     neon.computeBoundingSphere();
     this.group.add(neon);
 
-    // Glowing rooftop & facade billboards.
+    // Glowing rooftop & facade billboards + Big Ben clock faces.
     this.buildBillboards();
+    this.buildClockFaces();
 
     // Street furniture.
     const props = buildStreetProps(this.layout, this.terrain, new RNG(`${settings.seed}:props`));
@@ -459,6 +461,24 @@ export class City {
     if (!usedFaces) faceGeo.dispose();
   }
 
+  private buildClockFaces(): void {
+    const faces = this.buildings.clockFaces;
+    if (faces.length === 0) return;
+    const tex = createClockFaceTexture();
+    this.textures.push(tex);
+    const mat = new MeshBasicMaterial({ map: tex, color: 0xffffff });
+    this.clockFaceMat = mat;
+    const geo = new PlaneGeometry(1, 1);
+    const mesh = new InstancedMesh(geo, mat, faces.length);
+    faces.forEach((f, i) => {
+      _q.setFromAxisAngle(_yAxis, f.yaw);
+      _m.compose(_p.set(f.x, f.y, f.z), _q, _s.set(f.size, f.size, 1));
+      mesh.setMatrixAt(i, _m);
+    });
+    mesh.computeBoundingSphere();
+    this.group.add(mesh);
+  }
+
   /* ---------------------------------------------------------- per frame */
 
   applyLighting(state: CityLightingState, time: number): void {
@@ -470,6 +490,13 @@ export class City {
     this.neonMat.color.setScalar(0.35 + state.neon * 4.5);
     const bbGlow = 0.72 + state.night * 0.48;
     for (const bm of this.billboardMats) bm.color.setScalar(bbGlow);
+    if (this.clockFaceMat) {
+      this.clockFaceMat.color.setRGB(
+        0.92 + state.night * 0.55,
+        0.90 + state.night * 0.36,
+        0.84 + state.night * 0.08,
+      );
+    }
     const blink = Math.sin(time * 2.4) > 0.55 ? 1 : 0.06;
     this.beaconMat.color.setRGB(blink * (1 + state.night * 5), blink * 0.08, blink * 0.03);
     this.signals.headMat.color.setScalar(0.95 + state.night * 2.0);
@@ -599,6 +626,153 @@ function createHelipadTexture(): CanvasTexture {
     ctx.fill();
   }
 
+  const tex = new CanvasTexture(c);
+  tex.colorSpace = SRGBColorSpace;
+  tex.anisotropy = 4;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/** 512x512 ornate Big Ben illuminated clock face with gold tracery, Roman numerals & spade hands. */
+function createClockFaceTexture(): CanvasTexture {
+  const s = 512;
+  const cx = s * 0.5;
+  const cy = s * 0.5;
+  const c = document.createElement('canvas');
+  c.width = s;
+  c.height = s;
+  const ctx = c.getContext('2d');
+  if (ctx) {
+    // Dark Gothic stone & gilded spandrel surround
+    ctx.fillStyle = '#2a241c';
+    ctx.fillRect(0, 0, s, s);
+    ctx.strokeStyle = '#d4af4c';
+    ctx.lineWidth = 14;
+    ctx.strokeRect(10, 10, s - 20, s - 20);
+
+    // Ornate gilded corner trefoils
+    ctx.fillStyle = '#d4af4c';
+    for (const [ox, oy] of [
+      [48, 48],
+      [s - 48, 48],
+      [48, s - 48],
+      [s - 48, s - 48],
+    ]) {
+      ctx.beginPath();
+      ctx.arc(ox, oy, 18, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Backlit opal cream dial
+    const rad = s * 0.42;
+    const grad = ctx.createRadialGradient(cx, cy, rad * 0.08, cx, cy, rad);
+    grad.addColorStop(0, '#fff9e6');
+    grad.addColorStop(0.78, '#f7e7be');
+    grad.addColorStop(1, '#dec68f');
+    ctx.beginPath();
+    ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    // Outer cast-iron & gold bezel rings
+    ctx.lineWidth = 14;
+    ctx.strokeStyle = '#1f2328';
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(cx, cy, rad + 9, 0, Math.PI * 2);
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = '#e6c052';
+    ctx.stroke();
+
+    // Minute track & 60 ticks
+    const minR = rad * 0.89;
+    ctx.beginPath();
+    ctx.arc(cx, cy, minR, 0, Math.PI * 2);
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#1f2328';
+    ctx.stroke();
+    for (let i = 0; i < 60; i++) {
+      const a = (i / 60) * Math.PI * 2 - Math.PI / 2;
+      const isHour = i % 5 === 0;
+      const r0 = isHour ? minR - 14 : minR - 7;
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(a) * r0, cy + Math.sin(a) * r0);
+      ctx.lineTo(cx + Math.cos(a) * minR, cy + Math.sin(a) * minR);
+      ctx.lineWidth = isHour ? 4.5 : 2;
+      ctx.strokeStyle = '#1d2026';
+      ctx.stroke();
+    }
+
+    // Inner Gothic compass rosette
+    const innerR = rad * 0.58;
+    ctx.beginPath();
+    ctx.arc(cx, cy, innerR, 0, Math.PI * 2);
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#c89e3c';
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(cx, cy, innerR * 0.86, 0, Math.PI * 2);
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#1f2328';
+    ctx.stroke();
+    for (let i = 0; i < 12; i++) {
+      const a = (i / 12) * Math.PI * 2;
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(a) * (innerR * 0.22), cy + Math.sin(a) * (innerR * 0.22));
+      ctx.lineTo(cx + Math.cos(a) * (innerR * 0.86), cy + Math.sin(a) * (innerR * 0.86));
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#b9933b';
+      ctx.stroke();
+    }
+
+    // Roman numerals I..XII
+    const numerals = ['XII', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X', 'XI'];
+    ctx.fillStyle = '#181a1f';
+    ctx.font = 'bold 34px Georgia, "Times New Roman", serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const numR = rad * 0.73;
+    numerals.forEach((txt, idx) => {
+      const a = (idx / 12) * Math.PI * 2 - Math.PI / 2;
+      const nx = cx + Math.cos(a) * numR;
+      const ny = cy + Math.sin(a) * numR;
+      ctx.save();
+      ctx.translate(nx, ny);
+      ctx.rotate(a + Math.PI / 2);
+      ctx.fillText(txt, 0, 0);
+      ctx.restore();
+    });
+
+    // Classic Big Ben clock hands (set to 10:10 for maximum visual balance)
+    const drawHand = (angleRad: number, len: number, width: number) => {
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(angleRad);
+      ctx.fillStyle = '#14171c';
+      ctx.beginPath();
+      ctx.moveTo(-width * 0.6, 22);
+      ctx.lineTo(-width * 0.45, -len * 0.72);
+      ctx.lineTo(-width * 1.1, -len * 0.80);
+      ctx.lineTo(0, -len);
+      ctx.lineTo(width * 1.1, -len * 0.80);
+      ctx.lineTo(width * 0.45, -len * 0.72);
+      ctx.lineTo(width * 0.6, 22);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    };
+    drawHand((10.17 / 12) * Math.PI * 2, rad * 0.56, 11);
+    drawHand((10 / 60) * Math.PI * 2, rad * 0.82, 8);
+
+    // Gilded center boss
+    ctx.beginPath();
+    ctx.arc(cx, cy, 14, 0, Math.PI * 2);
+    ctx.fillStyle = '#e5be4f';
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#181a1f';
+    ctx.stroke();
+  }
   const tex = new CanvasTexture(c);
   tex.colorSpace = SRGBColorSpace;
   tex.anisotropy = 4;

@@ -89,6 +89,8 @@ export interface PatchOptions {
   surface?: 'road' | 'plinth';
   /** Automotive or architectural reflective tinted glass shader. */
   glass?: boolean;
+  /** GTA 3-style RGBA vehicle UV wrap texture (alpha > 0.75 = painted panels tinted by instanceColor). */
+  vehicleWrap?: Texture;
 }
 
 const dgHash13 = Fn(([p3_in]: [ReturnType<typeof vec3>]) => {
@@ -489,6 +491,23 @@ export function patchCityMaterial(mat: MeshStandardMaterial, opts: PatchOptions)
     metalNode = pane.metal;
   }
 
+  if (opts.vehicleWrap) {
+    const wrapSample = texture(opts.vehicleWrap, uv());
+    const paintMask = smoothstep(0.65, 0.88, wrapSample.a);
+    const tintedPaint = wrapSample.rgb.mul(materialColor.rgb);
+    workingColor = mix(wrapSample.rgb, tintedPaint, paintMask);
+    // Subtle sky reflection: glossy clearcoat on painted metal, stronger reflection on dark blue window glass
+    const isGlassHint = float(1.0)
+      .sub(paintMask)
+      .mul(smoothstep(0.02, 0.08, wrapSample.b.sub(wrapSample.r)));
+    const { skyRefl, fresnel } = sampleSkyReflection(worldNormal, viewDir, float(0.05));
+    const reflAmt = mix(paintMask.mul(0.24), float(0.68), isGlassHint);
+    workingColor = mix(workingColor, skyRefl, fresnel.mul(reflAmt));
+    dgWinEmitNode = dgWinEmitNode.add(skyRefl.mul(fresnel).mul(isGlassHint.mul(0.32)));
+    roughNode = mix(mix(float(0.58), float(0.24), paintMask), float(0.07), isGlassHint);
+    metalNode = mix(mix(float(0.15), float(0.45), paintMask), float(0.18), isGlassHint);
+  }
+
   if (opts.glass) {
     const { skyRefl, fresnel } = sampleSkyReflection(worldNormal, viewDir, float(0.08));
     workingColor = mix(workingColor, skyRefl, fresnel.mul(0.82));
@@ -531,8 +550,8 @@ export function patchCityMaterial(mat: MeshStandardMaterial, opts: PatchOptions)
     dgSheenNode = cityUniforms.uWetness.mul(0.12).add(dgPuddleNode.mul(0.3));
   }
 
-  if (opts.windows || opts.cylWindows || opts.wet || opts.surface || opts.glass) {
-    nodeMat.colorNode = vec4(workingColor, materialColor.a);
+  if (opts.windows || opts.cylWindows || opts.wet || opts.surface || opts.glass || opts.vehicleWrap) {
+    nodeMat.colorNode = vec4(workingColor, opts.vehicleWrap ? float(1.0) : materialColor.a);
   }
 
   if (opts.wet) {

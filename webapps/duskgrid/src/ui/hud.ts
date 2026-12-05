@@ -86,7 +86,6 @@ export class HUD {
   private readonly toastEl: HTMLDivElement;
 
   // Top-left performance card elements
-  private readonly modeBadgeEl: HTMLElement;
   private readonly fpsValEl: HTMLElement;
   private readonly msValEl: HTMLElement;
   private readonly avgValEl: HTMLElement;
@@ -136,11 +135,16 @@ export class HUD {
   private dashcamFovBinding!: RangeBinding;
   private droneSpeedBinding!: RangeBinding;
   private pixelRatioBinding!: RangeBinding;
+  private motionBlurBinding!: RangeBinding;
+  private readonly fpsCapButtons = new Map<number, HTMLButtonElement>();
+  private fpsCapValueEl!: HTMLElement;
   private pauseCheck!: HTMLInputElement;
   private audioCheck!: HTMLInputElement;
   private bloomCheck!: HTMLInputElement;
   private shadowsCheck!: HTMLInputElement;
   private crtCheck!: HTMLInputElement;
+  private ambientCheck!: HTMLInputElement;
+  private ambientQuickBtn!: HTMLButtonElement;
   private dashcamCrtCheck!: HTMLInputElement;
   private readonly crtOverlayEl: HTMLDivElement;
   private readonly crtTimeEl: HTMLElement;
@@ -182,21 +186,9 @@ export class HUD {
     this.toastEl = el('div', 'dg-toast');
     this.root.appendChild(this.toastEl);
 
-    // ---- Top-left Performance Telemetry + FPS Graph
+    // ---- Top-left Performance Telemetry + FPS Graph (flush full-width Menu button attached below)
     const perfCard = el('div', 'dg-panel dg-perf-card');
-    const perfHead = el('div', 'dg-perf-head');
-    const brand = el('div', 'dg-brand');
-    this.modeBadgeEl = textEl('span', 'dg-badge', 'Sandbox');
-    brand.append(el('span', 'dg-logo-dot'), textEl('span', 'dg-title', 'Tiny Living City'));
-    perfHead.append(brand, this.modeBadgeEl);
-
-    const actions = el('div', 'dg-perf-actions');
-    const menuBtn = btn('Menu (M)', 'dg-btn small primary', () => this.setMenuOpen(true));
-    const benchQuickBtn = btn('Bench', 'dg-btn small', () => this.cb.onStartBenchmark());
-    benchQuickBtn.title = 'Run Standard Stress Benchmark';
-    const hideBtn = btn('Hide', 'dg-btn small', () => this.cb.onToggleHUD());
-    hideBtn.title = 'Toggle HUD (H)';
-    actions.append(menuBtn, benchQuickBtn, hideBtn);
+    const perfBody = el('div', 'dg-perf-body');
 
     const kpis = el('div', 'dg-perf-kpis');
     this.fpsValEl = textEl('span', 'dg-kpi-val fps-main', '--');
@@ -227,7 +219,9 @@ export class HUD {
     this.entitiesValEl.style.gridColumn = '1 / -1';
     meta.append(this.callsValEl, this.trisValEl, this.resValEl, this.entitiesValEl);
 
-    perfCard.append(perfHead, actions, kpis, this.graphCanvas, meta);
+    perfBody.append(kpis, this.graphCanvas, meta);
+    const menuBtn = btn('Menu (M)', 'dg-perf-menu-btn', () => this.setMenuOpen(true));
+    perfCard.append(perfBody, menuBtn);
     this.hudEl.appendChild(perfCard);
 
     // ---- Active Benchmark Progress Banner (top-center)
@@ -260,10 +254,22 @@ export class HUD {
     menuTitle.append(el('span', 'dg-logo-dot'), h1, this.menuBadgeEl, sub);
 
     const menuHeaderActions = el('div', 'dg-menu-header-actions');
-    const runBenchHeaderBtn = btn('Run Stress Benchmark', 'dg-btn primary', () => this.cb.onStartBenchmark());
+    this.ambientQuickBtn = btn('Ambient Mode (O)', 'dg-btn', () => {
+      const next = !this.ambientCheck.checked;
+      this.cb.onRenderChange({ ambientMode: next });
+      this.showToast(`Ambient Mode: ${next ? 'ON (Optimized)' : 'OFF'}`);
+    });
+    this.ambientQuickBtn.title = 'Toggle Ambient Performance Mode (O): tighter draw distance, atmospheric fog & off-screen culling';
+    const runBenchHeaderBtn = btn('Bench', 'dg-btn', () => this.cb.onStartBenchmark());
+    runBenchHeaderBtn.title = 'Run Standard Stress Benchmark (B)';
+    const hideUiHeaderBtn = btn('Hide UI (H)', 'dg-btn', () => {
+      this.setMenuOpen(false);
+      this.cb.onToggleHUD();
+    });
+    hideUiHeaderBtn.title = 'Hide all HUD overlays (press H to restore)';
     const pngHeaderBtn = btn('Capture PNG', 'dg-btn', () => this.cb.onCapturePNG());
-    const closeMenuBtn = btn('Resume Viewport (Esc)', 'dg-btn', () => this.setMenuOpen(false));
-    menuHeaderActions.append(runBenchHeaderBtn, pngHeaderBtn, closeMenuBtn);
+    const closeMenuBtn = btn('Resume Viewport (Esc)', 'dg-btn resume', () => this.setMenuOpen(false));
+    menuHeaderActions.append(this.ambientQuickBtn, runBenchHeaderBtn, hideUiHeaderBtn, pngHeaderBtn, closeMenuBtn);
     menuHeader.append(menuTitle, menuHeaderActions);
 
     const menuScroll = el('div', 'dg-menu-scroll');
@@ -577,11 +583,44 @@ export class HUD {
     );
     simCard.appendChild(this.pixelRatioBinding.input.closest('.dg-row') as HTMLElement);
 
+    this.motionBlurBinding = this.makeRange(
+      'Motion Blur',
+      0,
+      1,
+      0.05,
+      initialRender.motionBlur,
+      (v) => (v <= 0.001 ? 'Off' : `${Math.round(v * 100)}%`),
+      (v) => this.cb.onRenderChange({ motionBlur: v }),
+    );
+    simCard.appendChild(this.motionBlurBinding.input.closest('.dg-row') as HTMLElement);
+
+    // FPS Cap selector (24 / 30 / 60 / Unlimited)
+    const fpsCapRow = el('div', 'dg-row');
+    const fpsCapHead = el('div', 'dg-row-head');
+    this.fpsCapValueEl = textEl('strong', '', initialRender.fpsCap > 0 ? `${initialRender.fpsCap} FPS` : 'Unlimited');
+    fpsCapHead.append(textEl('span', '', 'FPS Cap'), this.fpsCapValueEl);
+    const fpsCapGroup = el('div', 'dg-inline');
+    const fpsOptions: { val: number; label: string }[] = [
+      { val: 24, label: '24' },
+      { val: 30, label: '30' },
+      { val: 60, label: '60' },
+      { val: 0, label: 'Max' },
+    ];
+    for (const opt of fpsOptions) {
+      const b = btn(opt.label, 'dg-btn small', () => this.cb.onRenderChange({ fpsCap: opt.val }));
+      b.classList.toggle('active', initialRender.fpsCap === opt.val);
+      this.fpsCapButtons.set(opt.val, b);
+      fpsCapGroup.appendChild(b);
+    }
+    fpsCapRow.append(fpsCapHead, fpsCapGroup);
+    simCard.appendChild(fpsCapRow);
+
     this.pauseCheck = this.addToggle(simCard, 'Pause Simulation (P)', initialSim.paused, (v) => this.cb.onSimChange({ paused: v }));
     this.audioCheck = this.addToggle(simCard, 'Ambient City Audio (U)', initialSim.audioEnabled, (v) => this.cb.onSimChange({ audioEnabled: v }));
     this.bloomCheck = this.addToggle(simCard, 'HDR Bloom', initialRender.bloom, (v) => this.cb.onRenderChange({ bloom: v }));
     this.shadowsCheck = this.addToggle(simCard, 'Sun Shadows', initialRender.shadows, (v) => this.cb.onRenderChange({ shadows: v }));
     this.crtCheck = this.addToggle(simCard, 'CRT Video Effect (V)', initialRender.crt, (v) => this.cb.onRenderChange({ crt: v }));
+    this.ambientCheck = this.addToggle(simCard, 'Ambient Mode (O)', initialRender.ambientMode, (v) => this.cb.onRenderChange({ ambientMode: v }));
     menuGrid.appendChild(simCard);
 
     this.syncPresets(presets, this.activePresetName);
@@ -905,10 +944,10 @@ export class HUD {
   syncBenchmarkProgress(progress: BenchmarkProgress | null): void {
     if (!progress) {
       this.benchBannerEl.classList.add('hidden');
-      this.modeBadgeEl.textContent = 'Sandbox';
+      this.menuBadgeEl.textContent = this.ambientCheck.checked ? 'Ambient Mode' : 'Standard Stress Test';
       return;
     }
-    this.modeBadgeEl.textContent = `Bench ${progress.step}/${progress.totalSteps}`;
+    this.menuBadgeEl.textContent = `Bench ${progress.step}/${progress.totalSteps}`;
     this.benchBannerEl.classList.remove('hidden');
     this.benchBannerTextEl.textContent = `Step ${progress.step}/${progress.totalSteps} · ${progress.vehicles} cars + ${progress.pedestrians} peds · ${Math.round(progress.liveFps)} FPS (< 29 stops)`;
     const pct = Math.min(100, (progress.stepElapsed / progress.stepDuration) * 100);
@@ -1053,8 +1092,19 @@ export class HUD {
     this.shadowsCheck.checked = render.shadows;
     this.crtCheck.checked = render.crt;
     this.dashcamCrtCheck.checked = render.crt;
+    this.ambientCheck.checked = render.ambientMode;
+    this.ambientQuickBtn.classList.toggle('active', render.ambientMode);
+    if (!this.benchBannerEl || this.benchBannerEl.classList.contains('hidden')) {
+      this.menuBadgeEl.textContent = render.ambientMode ? 'Ambient Mode' : 'Standard Stress Test';
+    }
     this.pixelRatioBinding.input.value = String(render.pixelRatio);
     this.pixelRatioBinding.valueEl.textContent = this.pixelRatioBinding.format(render.pixelRatio);
+    this.motionBlurBinding.input.value = String(render.motionBlur);
+    this.motionBlurBinding.valueEl.textContent = this.motionBlurBinding.format(render.motionBlur);
+    this.fpsCapValueEl.textContent = render.fpsCap > 0 ? `${render.fpsCap} FPS` : 'Unlimited';
+    for (const [val, b] of this.fpsCapButtons) {
+      b.classList.toggle('active', render.fpsCap === val);
+    }
   }
 
   syncCrtOverlay(crt: boolean, mode: CameraMode): void {

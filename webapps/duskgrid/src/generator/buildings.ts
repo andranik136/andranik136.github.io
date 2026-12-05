@@ -102,6 +102,14 @@ export interface BillboardSpec {
   rooftop: boolean;
 }
 
+export interface ClockFaceSpec {
+  x: number;
+  y: number;
+  z: number;
+  size: number;
+  yaw: number;
+}
+
 export interface BuildingData {
   boxes: BoxSpec[];
   cylinders: CylinderSpec[];
@@ -112,6 +120,7 @@ export interface BuildingData {
   beacons: { x: number; y: number; z: number }[];
   signs: SignSpec[];
   billboards: BillboardSpec[];
+  clockFaces: ClockFaceSpec[];
   footprints: Rect[][];
   buildingCount: number;
 }
@@ -214,6 +223,7 @@ class BuildingWriter {
   beacons: { x: number; y: number; z: number }[] = [];
   signs: SignSpec[] = [];
   billboards: BillboardSpec[] = [];
+  clockFaces: ClockFaceSpec[] = [];
   count = 0;
 
   private landmarks = {
@@ -547,13 +557,15 @@ class BuildingWriter {
       const midFloors = Math.round(floors * 0.22);
       const upperFloors = Math.max(4, floors - baseFloors - midFloors);
 
-      // Stepped cruciform base shaft
+      // Stepped cruciform base shaft (non-overlapping arms so zero coplanar faces ever Z-fight)
       const notch = minSide * 0.12;
       const baseTop = groundY + baseFloors * floorH;
       const armX: Rect = { x0: p.x0, x1: p.x1, z0: p.z0 + notch, z1: p.z1 - notch };
-      const armZ: Rect = { x0: p.x0 + notch, x1: p.x1 - notch, z0: p.z0, z1: p.z1 };
+      const armZN: Rect = { x0: p.x0 + notch, x1: p.x1 - notch, z0: p.z0, z1: armX.z0 };
+      const armZS: Rect = { x0: p.x0 + notch, x1: p.x1 - notch, z0: armX.z1, z1: p.z1 };
       this.box(armX, baseBottom, baseTop, color, groundY, floorH, 4, seed, cellW, occupancy, store);
-      this.box(armZ, baseBottom, baseTop, color, groundY, floorH, 4, seed + 0.19, cellW, occupancy, store);
+      this.box(armZN, baseBottom, baseTop, color, groundY, floorH, 4, seed + 0.19, cellW, occupancy, store);
+      this.box(armZS, baseBottom, baseTop, color, groundY, floorH, 4, seed + 0.31, cellW, occupancy, store);
       this.plain(expand(armX, 0.2), baseTop - 0.1, baseTop + 0.4, trim);
 
       // Middle square setback
@@ -886,21 +898,31 @@ class BuildingWriter {
         const mainTop = podTop + remFloors * floorH;
         const wingTop = podTop + Math.max(3, remFloors - rng.int(0, 2)) * floorH;
 
+        // Non-overlapping L-shape: armA spans full Z, armB abuts armA cleanly along X (zero coplanar Z-fighting)
         const armA: Rect = flipX
           ? { x0: inner.x0, x1: inner.x0 + iw * wingFracW, z0: inner.z0, z1: inner.z1 }
           : { x0: inner.x1 - iw * wingFracW, x1: inner.x1, z0: inner.z0, z1: inner.z1 };
-        const armB: Rect = flipZ
-          ? { x0: inner.x0, x1: inner.x1, z0: inner.z0, z1: inner.z0 + id * wingFracD }
-          : { x0: inner.x0, x1: inner.x1, z0: inner.z1 - id * wingFracD, z1: inner.z1 };
+        const armB: Rect = {
+          x0: flipX ? armA.x1 : inner.x0,
+          x1: flipX ? inner.x1 : armA.x0,
+          z0: flipZ ? inner.z0 : inner.z1 - id * wingFracD,
+          z1: flipZ ? inner.z0 + id * wingFracD : inner.z1,
+        };
 
         this.box(armA, podTop + 0.3, mainTop, color, groundY, floorH, style, seed + 0.2, cellW, occupancy, 0);
         this.box(armB, podTop + 0.3, wingTop, color, groundY, floorH, style, seed + 0.5, cellW, occupancy, 0);
         this.addParapet(armA, mainTop, 0.65, trim);
         this.addParapet(armB, wingTop, 0.65, trim);
 
-        // Balconies on street-facing main bar
+        // Balconies only on exterior street-facing sides of armA (never projecting into armB)
         const balcCol = new Color('#e9ecee');
-        this.addBalconies(armA, groundY, floorH, podFloors + 1, floors - 1, sides, balcCol);
+        const armASides: Sides = {
+          n: sides.n,
+          s: sides.s,
+          w: flipX && sides.w,
+          e: !flipX && sides.e,
+        };
+        this.addBalconies(armA, groundY, floorH, podFloors + 1, floors - 1, armASides, balcCol);
         this.addStandardRoofProps(armA, mainTop, floors, style, rng, false);
 
         roofRect = armA;
@@ -1148,6 +1170,175 @@ class BuildingWriter {
   ): void {
     this.signs.push({ x, y, z, sx, sy, sz, color, gx, gz, noSpill });
   }
+
+  /** Iconic Elizabeth Tower (Big Ben) Neo-Gothic clock tower — placed exactly once per city. */
+  bigBenClockTower(lot: Rect, rng: RNG): Rect {
+    this.count++;
+    const lw = lot.x1 - lot.x0;
+    const ld = lot.z1 - lot.z0;
+    const cx = (lot.x0 + lot.x1) * 0.5;
+    const cz = (lot.z0 + lot.z1) * 0.5;
+    const baseSize = Math.min(13.6, Math.max(9.6, Math.min(lw, ld) * 0.86));
+    const shaftSize = baseSize * 0.80;
+    const hs = Math.max(0.85, Math.min(1.35, this.heightScale));
+
+    const footprint: Rect = {
+      x0: cx - baseSize * 0.5,
+      x1: cx + baseSize * 0.5,
+      z0: cz - baseSize * 0.5,
+      z1: cz + baseSize * 0.5,
+    };
+
+    const gMin = Math.min(
+      this.terrain.height(footprint.x0, footprint.z0),
+      this.terrain.height(footprint.x1, footprint.z0),
+      this.terrain.height(footprint.x0, footprint.z1),
+      this.terrain.height(footprint.x1, footprint.z1),
+    );
+    const ground = this.terrain.height(cx, cz) + CURB_HEIGHT;
+    const baseY = gMin - 3.5;
+
+    const stoneMain = new Color('#d5be90');
+    const stoneDark = new Color('#b59d6f');
+    const stoneTrim = new Color('#eadcb8');
+    const goldTrim = new Color('#e6be4c');
+    const slateRoof = new Color('#29333e');
+    const darkIron = new Color('#1c222a');
+
+    // 1. Stepped Gothic stone podium / plinth
+    const plinthTop = ground + 7.5 * hs;
+    this.plain(footprint, baseY, ground + 2.4, stoneDark);
+    this.plain(expand(footprint, -0.45), ground + 2.4, plinthTop, stoneMain);
+    this.plain(expand(footprint, -0.25), plinthTop - 0.55, plinthTop + 0.35, stoneTrim);
+
+    // 2. Tall slender square Neo-Gothic masonry shaft
+    const shaftRect: Rect = {
+      x0: cx - shaftSize * 0.5,
+      x1: cx + shaftSize * 0.5,
+      z0: cz - shaftSize * 0.5,
+      z1: cz + shaftSize * 0.5,
+    };
+    const shaftTop = plinthTop + 48 * hs;
+    const seed = rng.range(0, 100);
+    this.box(shaftRect, plinthTop, shaftTop, stoneMain, ground, 4.2, 4, seed, 2.2, 0.35, 0);
+
+    // 4 Corner buttresses + horizontal Gothic string-courses
+    const buttW = shaftSize * 0.14;
+    const corners: [number, number][] = [
+      [shaftRect.x0, shaftRect.z0],
+      [shaftRect.x1, shaftRect.z0],
+      [shaftRect.x0, shaftRect.z1],
+      [shaftRect.x1, shaftRect.z1],
+    ];
+    for (const [bx, bz] of corners) {
+      this.plain(
+        { x0: bx - buttW * 0.55, x1: bx + buttW * 0.55, z0: bz - buttW * 0.55, z1: bz + buttW * 0.55 },
+        plinthTop,
+        shaftTop + 1.2,
+        stoneTrim,
+      );
+    }
+    for (let k = 1; k <= 4; k++) {
+      const bandY = plinthTop + ((shaftTop - plinthTop) * k) / 5;
+      this.plain(expand(shaftRect, 0.22), bandY - 0.25, bandY + 0.25, stoneTrim);
+    }
+
+    // 3. Projecting corbelled stone collar & gilded gallery below clock chamber
+    const collarTop = shaftTop + 2.6 * hs;
+    this.plain(expand(shaftRect, 0.45), shaftTop, shaftTop + 1.3 * hs, stoneDark);
+    this.plain(expand(shaftRect, 0.85), shaftTop + 1.3 * hs, collarTop, stoneTrim);
+    this.plain(expand(shaftRect, 0.92), collarTop - 0.35, collarTop + 0.15, goldTrim);
+
+    // 4. Flared 4-sided Clock Chamber housing the iconic illuminated dials
+    const chamberSize = shaftSize + 1.4;
+    const chamberRect: Rect = {
+      x0: cx - chamberSize * 0.5,
+      x1: cx + chamberSize * 0.5,
+      z0: cz - chamberSize * 0.5,
+      z1: cz + chamberSize * 0.5,
+    };
+    const chamberH = chamberSize * 0.96;
+    const chamberTop = collarTop + chamberH;
+    this.plain(chamberRect, collarTop, chamberTop, stoneMain);
+    this.plain(expand(chamberRect, 0.24), collarTop, collarTop + 0.55, goldTrim);
+    this.plain(expand(chamberRect, 0.28), chamberTop - 0.65, chamberTop + 0.25, stoneTrim);
+    this.plain(expand(chamberRect, 0.34), chamberTop - 0.22, chamberTop + 0.18, goldTrim);
+
+    // 4 Illuminated Big Ben Clock Faces (N, S, E, W)
+    const dialSize = chamberSize * 0.76;
+    const dialY = collarTop + chamberH * 0.5;
+    const faceOff = chamberSize * 0.5 + 0.12;
+    this.clockFaces.push(
+      { x: cx, y: dialY, z: cz + faceOff, size: dialSize, yaw: 0 },
+      { x: cx, y: dialY, z: cz - faceOff, size: dialSize, yaw: Math.PI },
+      { x: cx + faceOff, y: dialY, z: cz, size: dialSize, yaw: Math.PI / 2 },
+      { x: cx - faceOff, y: dialY, z: cz, size: dialSize, yaw: -Math.PI / 2 },
+    );
+
+    // 4 Corner Gothic pinnacles / spirelets framing the roof base
+    const pinOff = chamberSize * 0.46;
+    const pinW = chamberSize * 0.14;
+    const pinTop = chamberTop + 4.4 * hs;
+    for (const [sx, sz] of [
+      [-1, -1],
+      [1, -1],
+      [-1, 1],
+      [1, 1],
+    ] as const) {
+      const px = cx + sx * pinOff;
+      const pz = cz + sz * pinOff;
+      const pr: Rect = { x0: px - pinW * 0.5, x1: px + pinW * 0.5, z0: pz - pinW * 0.5, z1: pz + pinW * 0.5 };
+      this.plain(pr, collarTop, pinTop, stoneTrim);
+      this.pyramid(pr, pinTop, pinTop + 3.6 * hs, slateRoof);
+    }
+
+    // 5. Lower steeply-pitched dark-slate pyramid skirt -> open Belfry Lantern -> upper Gothic Spire
+    const lowerRoofTop = chamberTop + 7.2 * hs;
+    const belfrySize = chamberSize * 0.64;
+    const belfryRect: Rect = {
+      x0: cx - belfrySize * 0.5,
+      x1: cx + belfrySize * 0.5,
+      z0: cz - belfrySize * 0.5,
+      z1: cz + belfrySize * 0.5,
+    };
+    this.pyramid(expand(chamberRect, 0.15), chamberTop, lowerRoofTop + 4.5 * hs, slateRoof);
+    const belfryTop = lowerRoofTop + 6.4 * hs;
+    this.plain(belfryRect, lowerRoofTop, belfryTop, darkIron);
+    this.pushSign(
+      cx,
+      lowerRoofTop + (belfryTop - lowerRoofTop) * 0.52,
+      cz,
+      belfrySize * 0.72,
+      (belfryTop - lowerRoofTop) * 0.48,
+      belfrySize * 0.72,
+      new Color('#ffd978'),
+      cx,
+      cz,
+      true,
+    );
+    const bpW = belfrySize * 0.16;
+    for (const [sx, sz] of [
+      [-1, -1],
+      [1, -1],
+      [-1, 1],
+      [1, 1],
+    ] as const) {
+      const px = cx + sx * (belfrySize * 0.46);
+      const pz = cz + sz * (belfrySize * 0.46);
+      this.plain({ x0: px - bpW * 0.5, x1: px + bpW * 0.5, z0: pz - bpW * 0.5, z1: pz + bpW * 0.5 }, lowerRoofTop, belfryTop + 0.5, stoneTrim);
+    }
+    this.plain(expand(belfryRect, 0.3), belfryTop - 0.35, belfryTop + 0.25, goldTrim);
+
+    // Tall iconic steeply-pitched Gothic needle spire + gilded cresting + finial
+    const spireTop = belfryTop + 17.5 * hs;
+    this.pyramid(expand(belfryRect, 0.2), belfryTop, spireTop, slateRoof);
+    this.plainCylinder(cx, cz, 0.38, spireTop - 1.2, spireTop + 2.8 * hs, goldTrim);
+    this.plainCylinder(cx, cz, 0.65, spireTop + 0.6 * hs, spireTop + 1.4 * hs, goldTrim);
+    this.plainCylinder(cx, cz, 0.12, spireTop + 2.8 * hs, spireTop + 6.5 * hs, goldTrim);
+    this.beacons.push({ x: cx, y: spireTop + 6.7 * hs, z: cz });
+
+    return footprint;
+  }
 }
 
 function splitFloors(total: number, parts: number, rng: RNG, out: number[]): void {
@@ -1172,15 +1363,40 @@ function expand(r: Rect, e: number): Rect {
   return { x0: r.x0 - e, z0: r.z0 - e, x1: r.x1 + e, z1: r.z1 + e };
 }
 
-/** Lay out parcels and generate DTLA-inspired buildings for every block. */
+/** Lay out parcels and generate DTLA-inspired buildings for every block (with exactly 1 Big Ben clock tower). */
 export function generateBuildings(layout: CityLayout, terrain: TerrainField, rng: RNG, heightScale: number): BuildingData {
   const writer = new BuildingWriter(terrain, heightScale);
   const footprints: Rect[][] = layout.blocks.map(() => []);
   const sw = layout.sidewalk;
 
+  // Pick exactly one prominent downtown block for the Big Ben clock tower (min 1, max 1).
+  let bigBenBlockIndex = -1;
+  let bestBigBenScore = -Infinity;
+  for (const block of layout.blocks) {
+    if (block.kind === 'park') continue;
+    const distFromCenter = Math.hypot(block.cx, block.cz) / Math.max(1, layout.half);
+    const plazaBonus = block.kind === 'plaza' ? 1.5 : 0;
+    const score = plazaBonus + block.density * 1.4 - distFromCenter * 0.9;
+    if (score > bestBigBenScore) {
+      bestBigBenScore = score;
+      bigBenBlockIndex = block.index;
+    }
+  }
+
   for (const block of layout.blocks) {
     if (block.kind === 'park') continue;
     const lot: Rect = { x0: block.x0 + sw + 0.4, z0: block.z0 + sw + 0.4, x1: block.x1 - sw - 0.4, z1: block.z1 - sw - 0.4 };
+    if (block.index === bigBenBlockIndex) {
+      // Dedicated civic square framing the sole Big Ben clock tower.
+      const lw = lot.x1 - lot.x0;
+      const ld = lot.z1 - lot.z0;
+      const cx = lot.x0 + lw * 0.5;
+      const cz = lot.z0 + ld * 0.5;
+      const span = Math.min(15.5, Math.min(lw, ld) * 0.58);
+      const towerLot: Rect = { x0: cx - span * 0.5, x1: cx + span * 0.5, z0: cz - span * 0.5, z1: cz + span * 0.5 };
+      footprints[block.index].push(writer.bigBenClockTower(towerLot, rng));
+      continue;
+    }
     if (block.kind === 'plaza') {
       // Signature DTLA tower set back on a public plaza.
       const lw = lot.x1 - lot.x0;
@@ -1228,6 +1444,7 @@ export function generateBuildings(layout: CityLayout, terrain: TerrainField, rng
     beacons: writer.beacons,
     signs: writer.signs,
     billboards: writer.billboards,
+    clockFaces: writer.clockFaces,
     footprints,
     buildingCount: writer.count,
   };

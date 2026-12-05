@@ -87,10 +87,45 @@ body,
   top: 14px;
   left: 14px;
   width: 312px;
-  padding: 12px 13px;
+  padding: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
-  gap: 9px;
+}
+
+.dg-perf-body {
+  padding: 11px 13px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dg-perf-menu-btn {
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 8px 12px;
+  border: 0;
+  border-top: 1px solid var(--dg-border);
+  border-radius: 0;
+  background: rgba(245, 158, 66, 0.14);
+  color: #ffd7a6;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.dg-perf-menu-btn:hover {
+  background: rgba(245, 158, 66, 0.28);
+  color: #fff3e0;
+}
+
+.dg-perf-menu-btn:active {
+  background: rgba(245, 158, 66, 0.36);
 }
 
 .dg-perf-head {
@@ -270,8 +305,26 @@ body,
 
 .dg-menu-header-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+.dg-btn.resume {
+  padding: 9px 18px;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: #120d08;
+  background: linear-gradient(135deg, #ffb457 0%, #f59238 100%);
+  border: 1px solid #ffd49c;
+  box-shadow: 0 0 20px rgba(245, 158, 66, 0.42), 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+
+.dg-btn.resume:hover {
+  background: linear-gradient(135deg, #ffc476 0%, #ffa34d 100%);
+  border-color: #ffe5c2;
+  box-shadow: 0 0 26px rgba(245, 158, 66, 0.6), 0 4px 14px rgba(0, 0, 0, 0.4);
 }
 
 .dg-menu-scroll {

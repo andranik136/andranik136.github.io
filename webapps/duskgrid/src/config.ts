@@ -33,6 +33,9 @@ export interface RenderSettings {
   bloom: boolean;
   shadows: boolean;
   crt: boolean;
+  motionBlur: number; // 0..1 (0 = off)
+  fpsCap: number; // 0 = Unlimited, otherwise target FPS (e.g. 24, 30, 60)
+  ambientMode: boolean;
   pixelRatio: number;
 }
 
@@ -51,6 +54,9 @@ export const STANDARD_BENCHMARK = {
     bloom: true,
     shadows: true,
     crt: false,
+    motionBlur: 0,
+    fpsCap: 0,
+    ambientMode: false,
     pixelRatio: Math.min(window.devicePixelRatio || 1, 1.5),
   } as RenderSettings,
 };
@@ -79,6 +85,9 @@ export const DEFAULT_RENDER: RenderSettings = {
   bloom: true,
   shadows: true,
   crt: false,
+  motionBlur: 1,
+  fpsCap: 24,
+  ambientMode: false,
   pixelRatio: Math.min(window.devicePixelRatio || 1, 1.5),
 };
 

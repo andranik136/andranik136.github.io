@@ -1,4 +1,4 @@
-import { PerspectiveCamera, Scene, Vector2 } from 'three';
+import { Matrix4, PerspectiveCamera, Quaternion, Scene, Vector2, Vector3 } from 'three';
 import { PostProcessing, WebGPURenderer } from 'three/webgpu';
 import {
   clamp,
@@ -7,8 +7,16 @@ import {
   floor,
   Fn,
   fract,
+  getScreenPosition,
+  getViewPosition,
+  If,
+  int,
+  length,
+  Loop,
   max,
+  min,
   mix,
+  Node,
   pass,
   ShaderNodeObject,
   sin,
@@ -21,26 +29,70 @@ import {
 } from 'three/tsl';
 import BloomNode, { bloom } from 'three/examples/jsm/tsl/display/BloomNode.js';
 
-/** Node-based HDR scene pass -> selective bloom -> frameless PS2 Vice City NTSC CRT effect (WebGPU / WebGL). */
+/** Node-based HDR scene pass -> camera motion blur -> selective bloom -> frameless PS2 Vice City NTSC CRT effect. */
 export class PostFX {
   private readonly postProcessing: PostProcessing;
   private readonly bloomPass: BloomNode;
   private readonly uCrtAmount = uniform(0);
+  private readonly uMotionBlur = uniform(0);
   private readonly uTime = uniform(0);
   private readonly uResolution = uniform(new Vector2(1280, 720));
+  private readonly uInvProj = uniform(new Matrix4());
+  private readonly uCurToPrevView = uniform(new Matrix4());
+  private readonly uPrevProj = uniform(new Matrix4());
 
-  constructor(private readonly renderer: WebGPURenderer, scene: Scene, camera: PerspectiveCamera) {
+  private motionBlurStrength = 0;
+  private hasPrevFrame = false;
+  private readonly prevViewMatrix = new Matrix4();
+  private readonly prevProjMatrix = new Matrix4();
+  private readonly prevCamPos = new Vector3();
+  private readonly prevCamQuat = new Quaternion();
+  private readonly tmpMat = new Matrix4();
+
+  constructor(
+    private readonly renderer: WebGPURenderer,
+    scene: Scene,
+    private readonly camera: PerspectiveCamera,
+  ) {
     renderer.info.autoReset = false;
     this.postProcessing = new PostProcessing(renderer);
     const scenePass = pass(scene, camera);
     const scenePassColor = scenePass.getTextureNode('output') as unknown as ShaderNodeObject<TextureNode>;
+    const scenePassDepth = scenePass.getTextureNode('depth') as unknown as ShaderNodeObject<TextureNode>;
     this.bloomPass = bloom(scenePassColor, 0.28, 0.32, 1.35);
     const bloomTex = (this.bloomPass as unknown as { getTextureNode(): ShaderNodeObject<TextureNode> }).getTextureNode();
 
-    const crtEffect = Fn(() => {
+    const postEffect = Fn(() => {
       const baseUv = uv();
       const crtAmt = this.uCrtAmount;
-      const cCenter = scenePassColor.uv(baseUv).rgb;
+      const cCenter = scenePassColor.uv(baseUv).rgb.toVar();
+
+      // Per-pixel depth-reprojected camera motion blur (bypassed with zero extra taps when Off)
+      If(this.uMotionBlur.greaterThan(0.001), () => {
+        const depth = min(scenePassDepth.uv(baseUv).r, float(0.9999));
+        const viewPos = getViewPosition(baseUv, depth, this.uInvProj);
+        const prevViewPos = this.uCurToPrevView.mul(vec4(viewPos, 1.0)).xyz;
+        const prevUv = getScreenPosition(prevViewPos, this.uPrevProj);
+
+        const rawVel = baseUv.sub(prevUv).mul(this.uMotionBlur);
+        const velLen = length(rawVel);
+        const clampedLen = min(velLen, float(0.045));
+        const vel = rawVel.mul(clampedLen.div(max(velLen, float(1e-5))));
+
+        // Interleaved per-pixel jitter removes stepping/banding along streaks
+        const jitter = fract(sin(dot(baseUv.mul(this.uResolution), vec2(12.9898, 78.233))).mul(43758.5453))
+          .sub(0.5)
+          .div(9.0);
+
+        const accum = vec3(0.0).toVar();
+        Loop({ start: int(0), end: int(9), type: 'int', condition: '<' }, ({ i }: { i: ShaderNodeObject<Node> }) => {
+          const t = float(i).div(8.0).sub(0.5).add(jitter);
+          const sampleUv = clamp(baseUv.add(vel.mul(t)), vec2(0.0), vec2(1.0));
+          accum.addAssign(scenePassColor.uv(sampleUv).rgb);
+        });
+        cCenter.assign(accum.div(9.0));
+      });
+
       const bloomRgb = bloomTex.uv(baseUv).rgb;
       const cleanRgb = cCenter.add(bloomRgb);
 
@@ -77,7 +129,7 @@ export class PostFX {
       return vec4(mix(cleanRgb, crtRgb, crtAmt), 1.0);
     });
 
-    this.postProcessing.outputNode = crtEffect();
+    this.postProcessing.outputNode = postEffect();
   }
 
   setSize(w: number, h: number, pixelRatio: number): void {
@@ -92,8 +144,42 @@ export class PostFX {
     this.uCrtAmount.value = enabled ? 1 : 0;
   }
 
+  setMotionBlur(amount: number): void {
+    this.motionBlurStrength = Math.max(0, Math.min(1, amount));
+    if (this.motionBlurStrength <= 0.001) {
+      this.uMotionBlur.value = 0;
+    }
+  }
+
   render(dt: number): void {
     this.uTime.value += dt;
+
+    this.camera.updateMatrixWorld();
+    const posJump = this.hasPrevFrame ? this.camera.position.distanceTo(this.prevCamPos) : Infinity;
+    const rotJump = this.hasPrevFrame ? this.camera.quaternion.angleTo(this.prevCamQuat) : Infinity;
+    const isCameraCut = !this.hasPrevFrame || posJump > 25 || rotJump > 0.6;
+
+    if (this.motionBlurStrength > 0.001 && !isCameraCut && dt > 0) {
+      // Normalize shutter angle to 60 FPS so blur length stays consistent across frame rates.
+      const fpsScale = Math.max(0.25, Math.min(2.0, 1 / 60 / Math.max(dt, 0.004)));
+      this.uMotionBlur.value = this.motionBlurStrength * 1.6 * fpsScale;
+      this.uInvProj.value.copy(this.camera.projectionMatrixInverse);
+      this.tmpMat.multiplyMatrices(this.prevViewMatrix, this.camera.matrixWorld);
+      this.uCurToPrevView.value.copy(this.tmpMat);
+      this.uPrevProj.value.copy(this.prevProjMatrix);
+    } else {
+      this.uMotionBlur.value = 0;
+      this.uInvProj.value.copy(this.camera.projectionMatrixInverse);
+      this.uCurToPrevView.value.identity();
+      this.uPrevProj.value.copy(this.camera.projectionMatrix);
+    }
+
+    this.prevViewMatrix.copy(this.camera.matrixWorldInverse);
+    this.prevProjMatrix.copy(this.camera.projectionMatrix);
+    this.prevCamPos.copy(this.camera.position);
+    this.prevCamQuat.copy(this.camera.quaternion);
+    this.hasPrevFrame = true;
+
     this.renderer.info.reset();
     this.postProcessing.render();
   }
