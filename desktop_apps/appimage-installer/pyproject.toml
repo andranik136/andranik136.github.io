@@ -1,0 +1,13 @@
+[project]
+name = "appimage-installer"
+version = "0.1.0"
+description = "Lightweight GTK4/Libadwaita AppImage installer for Bazzite Linux (KDE Plasma)."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "PyGObject>=3.46",
+    "Pillow>=10.0",
+]
+
+[project.scripts]
+appimage-installer = "appimage_installer.main:main"

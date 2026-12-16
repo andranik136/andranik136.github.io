@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1e293b"/>
+      <stop offset="55%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#090d16"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#2dd4bf"/>
+    </linearGradient>
+    <linearGradient id="cubeTop" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7dd3fc"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="cubeLeft" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#0369a1"/>
+    </linearGradient>
+    <linearGradient id="cubeRight" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0ea5e9"/>
+      <stop offset="100%" stop-color="#0d9488"/>
+    </linearGradient>
+    <linearGradient id="arrowGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#bae6fd"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded icon plate -->
+  <rect x="14" y="14" width="228" height="228" rx="52" fill="url(#bg)" stroke="url(#ring)" stroke-width="5"/>
+
+  <!-- Subtle dashed drop-zone frame -->
+  <rect x="34" y="34" width="188" height="188" rx="36" fill="none" stroke="#38bdf8" stroke-opacity="0.28" stroke-width="3" stroke-dasharray="12 10"/>
+
+  <!-- Isometric AppImage package cube -->
+  <polygon points="128,54 188,88 128,122 68,88" fill="url(#cubeTop)"/>
+  <polygon points="68,94 125,127 125,192 68,158" fill="url(#cubeLeft)"/>
+  <polygon points="188,94 131,127 131,192 188,158" fill="url(#cubeRight)"/>
+
+  <!-- Downward install badge on lower-right -->
+  <circle cx="176" cy="176" r="36" fill="#0f172a" stroke="url(#ring)" stroke-width="4.5"/>
+  <path d="M176 157 L176 187 M162 175 L176 189 L190 175" fill="none" stroke="url(#arrowGrad)" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="160" y="195" width="32" height="5" rx="2.5" fill="url(#ring)"/>
+</svg>
