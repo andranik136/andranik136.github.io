@@ -1,4 +1,4 @@
-export type StreamProfileId = 'desktop' | 'gaming';
+export type StreamProfileId = 'performance' | 'standard' | 'quality';
 export type SessionMode = 'desktop' | 'gamemode' | 'unknown';
 export type SessionTarget = 'plasma' | 'gamescope';
 export type PowerAction = 'suspend' | 'reboot';
@@ -42,7 +42,7 @@ export interface StatusResponse {
   portal: PortalInfo;
   active_session: SessionMode;
   tailscale: TailscaleInfo;
-  default_profile: 'desktop';
+  default_profile: StreamProfileId;
   profiles: StreamProfile[];
   timestamp: string;
 }
@@ -102,6 +102,40 @@ export interface PowerResponse {
   message: string;
 }
 
+export interface ServiceRestartResponse {
+  ok: boolean;
+  message: string;
+}
+
 export interface ApiErrorPayload {
   detail?: string | Array<{ msg?: string }>;
+}
+
+export type DisplayPresetId = 'native' | 'ipad' | 'iphone_landscape' | 'iphone_portrait';
+
+export interface DisplayPresetInfo {
+  id: DisplayPresetId;
+  label: string;
+  aspect_label: string;
+  width: number;
+  height: number;
+  rotation: 'none' | 'left' | 'right' | 'inverted';
+  scale: number;
+}
+
+export interface DisplayPresetsResponse {
+  available: boolean;
+  output_name: string | null;
+  current_width: number | null;
+  current_height: number | null;
+  current_scale: number | null;
+  current_rotation: string | null;
+  active_preset: DisplayPresetId | 'custom';
+  auto_restore: boolean;
+  presets: DisplayPresetInfo[];
+}
+
+export interface DisplayPresetRequest {
+  preset?: DisplayPresetId;
+  auto_restore?: boolean;
 }

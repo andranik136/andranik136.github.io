@@ -89,6 +89,7 @@ class _PipeWireVideoTrack(VideoStreamTrack):
         fps: int,
         loop: asyncio.AbstractEventLoop,
         on_error: Callable[[str], None],
+        on_resize: Callable[[int, int], None] | None = None,
     ) -> None:
         super().__init__()
         self._fd = pipewire_fd
@@ -96,6 +97,8 @@ class _PipeWireVideoTrack(VideoStreamTrack):
         self._fps = max(1, int(fps))
         self._loop = loop
         self._on_error = on_error
+        self._on_resize = on_resize
+        self._last_size: tuple[int, int] | None = None
 
         self._pipeline: Gst.Pipeline | None = None
         self._ratecaps: Gst.Element | None = None
@@ -177,6 +180,13 @@ class _PipeWireVideoTrack(VideoStreamTrack):
             if not ok_w or not ok_h or width <= 0 or height <= 0:
                 continue
 
+            if self._on_resize is not None and self._last_size != (width, height):
+                self._last_size = (width, height)
+                try:
+                    self._on_resize(width, height)
+                except Exception:
+                    pass
+
             mapped, map_info = buf.map(Gst.MapFlags.READ)
             if not mapped:
                 continue
@@ -252,6 +262,7 @@ class WebRTCPeerSession:
         bitrate_kbps: int,
         on_signal: Callable[[dict[str, Any]], None],
         on_input: Callable[[dict[str, Any]], None],
+        on_resize: Callable[[int, int], None] | None = None,
     ) -> None:
         self._fd = pipewire_fd
         self._node_id = node_id
@@ -259,6 +270,7 @@ class WebRTCPeerSession:
         self._bitrate_kbps = bitrate_kbps
         self._on_signal = on_signal
         self._on_input = on_input
+        self._on_resize = on_resize
         self._encoder_kind, _ = detect_gst_encoder()
 
         self._pc: RTCPeerConnection | None = None
@@ -287,6 +299,7 @@ class WebRTCPeerSession:
             fps=self._fps,
             loop=loop,
             on_error=lambda msg: self._on_signal({"type": "error", "message": msg}),
+            on_resize=self._on_resize,
         )
         track.start()
         self._track = track

@@ -4,7 +4,7 @@
     "title": "Remote Desktop",
     "date": "December 2026",
     "category": "Desktop Apps",
-    "description": "A single-file AppImage remote desktop & iOS-ready PWA for Bazzite Linux (KDE Wayland) over Tailscale HTTPS — zero terminal commands, Node.js, or Podman required. Automatically checks and starts Tailscale with guided sign-in and phone/device setup, streams natively via XDG Desktop Portal + PipeWire + WebRTC H.264 (30 FPS Desktop / 60 FPS+ Gaming), and includes a multi-touch trackpad with cursor acceleration, sensitivity slider, remote keyboard, and KDE system tray.",
+    "description": "A single-file AppImage remote desktop & iOS-ready PWA for Bazzite Linux (KDE Wayland) over Tailscale HTTPS — zero terminal commands, Node.js, or Podman required. Automatically checks and starts Tailscale with guided sign-in and device setup, streams natively via XDG Desktop Portal + PipeWire + WebRTC H.264 with Performance / Standard / Quality tiers, matches iPad & iPhone screen aspect ratios (auto-restoring on disconnect), and includes pinch-to-zoom, trackpad acceleration, sensitivity slider, remote keyboard, and KDE system tray.",
     "image": "/media/project-previews/remote-desktop.png",
     "link": "/desktop_apps/RemoteDesktop-x86_64.AppImage",
     "downloadName": "RemoteDesktop-x86_64.AppImage"

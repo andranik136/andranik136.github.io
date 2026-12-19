@@ -23,6 +23,7 @@ import {
   Moon,
   RefreshCw,
   RotateCcw,
+  RotateCw,
   Server,
   ShieldCheck,
   Smartphone,
@@ -33,6 +34,7 @@ import {
   authorizePortal,
   fetchSetupState,
   fetchStatus,
+  restartHostService,
   switchSession,
   triggerPowerAction,
 } from './api';
@@ -55,26 +57,61 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
 }
 
+const STREAM_TIER_STORAGE_KEY = 'remoteDesktop:streamTier';
+const TIER_ORDER: StreamProfileId[] = ['performance', 'standard', 'quality'];
+
 const FALLBACK_PROFILES: StreamProfile[] = [
   {
-    id: 'desktop',
-    label: 'Desktop',
+    id: 'performance',
+    label: 'Performance',
     fps: 30,
-    bitrate_kbps: 6000,
-    bitrate_mbps: 6,
-    is_default: true,
-    description: 'Sharp text, smooth scrolling, and low battery draw.',
+    bitrate_kbps: 10000,
+    bitrate_mbps: 10,
+    is_default: false,
+    description: 'Low bandwidth and battery draw for cellular or everyday work.',
   },
   {
-    id: 'gaming',
-    label: 'High Frame Rate / Gaming',
+    id: 'standard',
+    label: 'Standard',
     fps: 60,
     bitrate_kbps: 25000,
     bitrate_mbps: 25,
+    is_default: true,
+    description: 'Smooth 60 FPS balance of sharpness and responsiveness.',
+  },
+  {
+    id: 'quality',
+    label: 'Quality',
+    fps: 60,
+    bitrate_kbps: 50000,
+    bitrate_mbps: 50,
     is_default: false,
-    description: 'Low-latency 60 FPS+ preset for games and fast motion.',
+    description: 'Up to 60+ FPS (matches display refresh rate) at maximum bitrate.',
   },
 ];
+
+function loadSavedTier(): StreamProfileId {
+  try {
+    const raw = window.localStorage.getItem(STREAM_TIER_STORAGE_KEY);
+    if (raw === 'performance' || raw === 'standard' || raw === 'quality') {
+      return raw;
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  return 'standard';
+}
+
+function formatTierFps(profile: StreamProfile): string {
+  if (profile.id === 'quality') {
+    return profile.fps > 60 ? `${profile.fps} FPS` : '60+ FPS';
+  }
+  return `${profile.fps} FPS`;
+}
+
+function formatTierBitrate(profile: StreamProfile): string {
+  return profile.id === 'quality' ? 'Max Mbps' : `${profile.bitrate_mbps} Mbps`;
+}
 
 const STATUS_POLL_INTERVAL_MS = 15_000;
 
@@ -104,7 +141,7 @@ export default function App() {
   const [fetchError, setFetchError] = useState<string | null>(null);
 
   const [streaming, setStreaming] = useState(false);
-  const [selectedProfileId, setSelectedProfileId] = useState<StreamProfileId>('desktop');
+  const [selectedProfileId, setSelectedProfileId] = useState<StreamProfileId>(loadSavedTier);
 
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [copiedHost, setCopiedHost] = useState(false);
@@ -202,17 +239,27 @@ export default function App() {
     }
   }, [pendingPowerAction]);
 
-  const profiles = statusData?.profiles?.length ? statusData.profiles : FALLBACK_PROFILES;
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STREAM_TIER_STORAGE_KEY, selectedProfileId);
+    } catch {
+      // Ignore storage quota or privacy errors.
+    }
+  }, [selectedProfileId]);
 
-  const desktopProfile = useMemo(
-    () => profiles.find((item) => item.id === 'desktop') ?? FALLBACK_PROFILES[0],
-    [profiles],
+  const profiles = useMemo(() => {
+    const source = statusData?.profiles?.length ? statusData.profiles : FALLBACK_PROFILES;
+    return TIER_ORDER.map(
+      (id) =>
+        source.find((item) => item.id === id) ??
+        FALLBACK_PROFILES.find((item) => item.id === id)!,
+    );
+  }, [statusData?.profiles]);
+
+  const activeProfile = useMemo(
+    () => profiles.find((item) => item.id === selectedProfileId) ?? profiles[1] ?? FALLBACK_PROFILES[1],
+    [profiles, selectedProfileId],
   );
-  const gamingProfile = useMemo(
-    () => profiles.find((item) => item.id === 'gaming') ?? FALLBACK_PROFILES[1],
-    [profiles],
-  );
-  const activeProfile = selectedProfileId === 'gaming' ? gamingProfile : desktopProfile;
 
   const handleTabKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
@@ -280,6 +327,24 @@ export default function App() {
     } catch (err) {
       setBanner({
         text: err instanceof ApiError ? err.message : 'Unable to switch host session.',
+        tone: 'error',
+      });
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleRestartService = async () => {
+    setActionBusy('restart-service');
+    setBanner({ text: 'Restarting Remote Desktop service…', tone: 'info' });
+    try {
+      await restartHostService();
+      await new Promise((resolve) => window.setTimeout(resolve, 2200));
+      await loadStatus(false);
+      setBanner({ text: 'Remote Desktop service restarted.', tone: 'info' });
+    } catch (err) {
+      setBanner({
+        text: err instanceof ApiError ? err.message : 'Unable to restart host service.',
         tone: 'error',
       });
     } finally {
@@ -579,126 +644,82 @@ export default function App() {
                 {hostName}
               </h1>
               <p className="mt-2 text-sm text-zinc-400">
-                Choose a streaming profile to connect immediately.
+                Ready to stream — pick a quality tier and connect.
               </p>
             </div>
 
-            {/* Stream launch cards */}
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <button
-                type="button"
-                onClick={() => handleLaunchStream('desktop')}
-                className="group relative flex h-full flex-col justify-between rounded-2xl border border-emerald-500/35 bg-gradient-to-b from-emerald-500/12 to-zinc-900/90 p-6 text-left shadow-lg transition duration-200 hover:-translate-y-0.5 hover:border-emerald-400/60 hover:from-emerald-500/18 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400"
-              >
-                <div className="flex w-full items-center justify-between">
-                  <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/15 text-emerald-300">
-                    <Laptop className="h-5 w-5" />
-                  </div>
-                  <span className="rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
-                    Default
-                  </span>
+            {/* Single large Connect button */}
+            <button
+              type="button"
+              onClick={() => handleLaunchStream(activeProfile.id)}
+              className="group relative flex w-full items-center justify-between gap-3 rounded-2xl border border-emerald-500/45 bg-gradient-to-br from-emerald-500/20 via-emerald-500/10 to-zinc-900/95 p-5 text-left shadow-xl transition duration-200 hover:-translate-y-0.5 hover:border-emerald-400/70 hover:from-emerald-500/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400 sm:gap-4 sm:p-7"
+            >
+              <div className="flex min-w-0 items-center gap-3 sm:gap-4">
+                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-emerald-500/35 bg-emerald-500/18 text-emerald-300 shadow-inner sm:h-14 sm:w-14">
+                  <Laptop className="h-5 w-5 sm:h-7 sm:w-7" />
                 </div>
-
-                <div className="mt-6">
-                  <h2 className="text-lg font-semibold tracking-tight text-zinc-50">
-                    Desktop
-                  </h2>
-                  <p className="mt-1 text-xs leading-relaxed text-zinc-400">
-                    {desktopProfile.description}
-                  </p>
-                </div>
-
-                <div className="mt-6 flex items-center justify-between border-t border-zinc-800/80 pt-4">
-                  <span className="font-mono text-xs tabular-nums text-zinc-300">
-                    {desktopProfile.fps} FPS · {desktopProfile.bitrate_mbps} Mbps
-                  </span>
-                  <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-300 transition group-hover:translate-x-0.5">
+                <div className="min-w-0">
+                  <span className="block text-xl font-semibold tracking-tight text-zinc-50 sm:text-2xl">
                     Connect
-                    <ArrowUpRight className="h-3.5 w-3.5" />
+                  </span>
+                  <span className="mt-0.5 block font-mono text-[11px] leading-snug tabular-nums text-emerald-200/90 sm:mt-1 sm:text-sm">
+                    {activeProfile.label} · {formatTierFps(activeProfile)} ·{' '}
+                    {formatTierBitrate(activeProfile)}
                   </span>
                 </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => handleLaunchStream('gaming')}
-                className="group relative flex h-full flex-col justify-between rounded-2xl border border-zinc-800 bg-zinc-900/80 p-6 text-left shadow-lg transition duration-200 hover:-translate-y-0.5 hover:border-zinc-600 hover:bg-zinc-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-zinc-300"
-              >
-                <div className="flex w-full items-center justify-between">
-                  <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-zinc-700/80 bg-zinc-800/90 text-zinc-200">
-                    <Gamepad2 className="h-5 w-5" />
-                  </div>
-                  <span className="rounded-full border border-zinc-700 bg-zinc-800/70 px-2.5 py-0.5 text-[10px] font-medium uppercase tracking-wider text-zinc-400">
-                    Low latency
-                  </span>
-                </div>
-
-                <div className="mt-6">
-                  <h2 className="text-lg font-semibold tracking-tight text-zinc-50">
-                    Gaming
-                  </h2>
-                  <p className="mt-1 text-xs leading-relaxed text-zinc-400">
-                    {gamingProfile.description}
-                  </p>
-                </div>
-
-                <div className="mt-6 flex items-center justify-between border-t border-zinc-800/80 pt-4">
-                  <span className="font-mono text-xs tabular-nums text-zinc-300">
-                    {gamingProfile.fps} FPS+ · {gamingProfile.bitrate_mbps} Mbps
-                  </span>
-                  <span className="inline-flex items-center gap-1 text-xs font-semibold text-zinc-200 transition group-hover:translate-x-0.5">
-                    Connect
-                    <ArrowUpRight className="h-3.5 w-3.5" />
-                  </span>
-                </div>
-              </button>
-            </div>
-
-            {/* Subtle remote actions bar */}
-            <div className="mt-6 grid grid-cols-3 gap-1 rounded-2xl border border-zinc-800/80 bg-zinc-900/50 p-2 sm:flex sm:items-center sm:justify-between sm:gap-2 sm:px-4 sm:py-3">
-              <button
-                type="button"
-                onClick={() => void handleSwitchSession()}
-                disabled={actionBusy !== null}
-                className="inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-50 sm:px-2.5 sm:py-1.5"
-              >
-                {actionBusy === 'session' ? (
-                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-                ) : (
-                  <RefreshCw className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-                )}
-                <span className="truncate">{switchTargetLabel}</span>
-              </button>
-
-              <div className="contents sm:flex sm:items-center sm:gap-1">
-                <button
-                  type="button"
-                  onClick={() => setPendingPowerAction('suspend')}
-                  disabled={actionBusy !== null}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-50 sm:px-2.5 sm:py-1.5"
-                >
-                  {actionBusy === 'suspend' ? (
-                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-                  ) : (
-                    <Moon className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-                  )}
-                  <span>Sleep</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setPendingPowerAction('reboot')}
-                  disabled={actionBusy !== null}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-xs font-medium text-red-300 transition hover:bg-red-500/10 hover:text-red-200 disabled:opacity-50 sm:px-2.5 sm:py-1.5"
-                >
-                  {actionBusy === 'reboot' ? (
-                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-                  ) : (
-                    <RotateCcw className="h-3.5 w-3.5 shrink-0" />
-                  )}
-                  <span>Reboot</span>
-                </button>
               </div>
+
+              <span className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-emerald-500 p-2.5 text-sm font-semibold text-zinc-950 shadow-md transition group-hover:bg-emerald-400 sm:px-4 sm:py-2.5">
+                <span className="hidden sm:inline">Launch</span>
+                <ArrowUpRight className="h-4 w-4 transition group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
+              </span>
+            </button>
+
+            {/* 3-tier quality selector */}
+            <div
+              role="radiogroup"
+              aria-label="Stream quality tier"
+              className="mt-4 grid grid-cols-3 gap-2 sm:gap-3"
+            >
+              {profiles.map((tier) => {
+                const isSelected = tier.id === activeProfile.id;
+                return (
+                  <button
+                    key={tier.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={isSelected}
+                    onClick={() => setSelectedProfileId(tier.id)}
+                    className={`flex flex-col items-start rounded-2xl border p-3 text-left transition sm:p-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400 ${
+                      isSelected
+                        ? 'border-emerald-500/60 bg-emerald-500/12 text-zinc-50 shadow-md'
+                        : 'border-zinc-800 bg-zinc-900/75 text-zinc-300 hover:border-zinc-700 hover:bg-zinc-900'
+                    }`}
+                  >
+                    <div className="flex w-full items-center justify-between gap-1">
+                      <span
+                        className={`truncate text-xs font-semibold sm:text-sm ${
+                          isSelected ? 'text-zinc-50' : 'text-zinc-200'
+                        }`}
+                      >
+                        {tier.label}
+                      </span>
+                      <span
+                        className={`h-2 w-2 shrink-0 rounded-full transition ${
+                          isSelected ? 'bg-emerald-400' : 'bg-zinc-700'
+                        }`}
+                        aria-hidden="true"
+                      />
+                    </div>
+                    <div className="mt-2 space-y-0.5 font-mono text-[11px] leading-tight tabular-nums sm:text-xs">
+                      <span className={`block ${isSelected ? 'text-emerald-300' : 'text-zinc-400'}`}>
+                        {formatTierFps(tier)}
+                      </span>
+                      <span className="block text-zinc-400">{formatTierBitrate(tier)}</span>
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>
@@ -948,7 +969,7 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="mt-5 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  <div className="mt-5 grid grid-cols-2 gap-2.5">
                     <button
                       type="button"
                       onClick={() => void handleSwitchSession()}
@@ -961,6 +982,20 @@ export default function App() {
                         <RefreshCw className="h-3.5 w-3.5" />
                       )}
                       <span>{switchTargetLabel}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleRestartService()}
+                      disabled={actionBusy !== null}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-800/80 px-3 py-2.5 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700 disabled:opacity-50"
+                    >
+                      {actionBusy === 'restart-service' ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <RotateCw className="h-3.5 w-3.5" />
+                      )}
+                      <span>Restart Service</span>
                     </button>
 
                     <button

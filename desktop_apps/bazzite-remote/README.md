@@ -33,7 +33,7 @@ After installing, your browser opens to `http://127.0.0.1:8787`:
 3. **Open on Your Phone, Tablet, or Laptop:**
    - Install and sign in to **Tailscale** on the other device using the same account.
    - On your PC's **Host** tab, scan the **QR code** with your phone camera.
-   - Tap **Desktop** to start streaming immediately.
+   - Tap **Connect** (pick **Performance** `30 FPS / 10 Mbps`, **Standard** `60 FPS / 25 Mbps`, or **Quality** `60+ FPS / Max Mbps`).
 
 > **iPhone App Tip:** Open your Tailscale URL in **Safari** → tap **Share** → **Add to Home Screen**. Remote Desktop launches fullscreen with safe-area padding around the status bar, Dynamic Island, and home bar.
 
@@ -62,10 +62,12 @@ cd remote-desktop
 | Click and drag | Tap, then tap-and-drag |
 | Scroll | 2-finger drag |
 | Right-click | 2-finger tap |
+| Pinch (2 fingers) | Zoom & pan the live stream (`1×`–`4×`) |
+| Host Screen Fit | Tap top pill → **Sliders** icon → **Native / iPad (4:3) / iPhone Wide (16:9) / iPhone Tall (9:16)** (auto-restores on disconnect) |
 | Cursor speed & acceleration | Tap top pill → **Sliders** icon (`0.5×`–`3.5×`, `On`/`Off`, saved automatically) |
 | Remote keyboard | Tap the **Keyboard** button next to the FPS pill |
 | Switch to Direct Touch | Tap top pill → **Trackpad / Direct** toggle |
-| Switch 30 FPS ↔ 60 FPS+ | Tap the **30 FPS / 60 FPS+** button in the top pill |
+| Cycle quality tier | Tap the FPS pill to cycle **Performance (30 FPS)** → **Standard (60 FPS)** → **Quality (60+ FPS / Max)** |
 
 ---
 
@@ -129,6 +131,7 @@ tailscale serve off
 | --- | --- | --- |
 | `control-plane/main.py` | FastAPI control plane, setup wizard, static PWA host, WebSocket signaling | `127.0.0.1:8787` |
 | `control-plane/portal.py` | XDG Desktop Portal (`RemoteDesktop` + `ScreenCast`) + input injection | `~/.config/bazzite-remote/portal.json` |
+| `control-plane/display.py` | KDE Wayland aspect-ratio presets (`kscreen-doctor`) + auto-restore | `~/.config/bazzite-remote/display_restore.json` |
 | `control-plane/webrtc_streamer.py` | GStreamer PipeWire capture → `aiortc` WebRTC H.264 + input DataChannel | In-process |
 | `control-plane/tray.py` | Native KDE system tray indicator & quick actions | `bazzite-remote-tray.service` |
 | `desktop/appimage_gui.py` | Native GTK 4 + Libadwaita AppImage installer & management window | Bundled in AppImage |

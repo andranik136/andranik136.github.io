@@ -1,8 +1,11 @@
 import type {
   ApiErrorPayload,
+  DisplayPresetRequest,
+  DisplayPresetsResponse,
   PortalAuthorizeResponse,
   PowerAction,
   PowerResponse,
+  ServiceRestartResponse,
   SessionSwitchResponse,
   SessionTarget,
   SetupStateResponse,
@@ -102,5 +105,24 @@ export function triggerPowerAction(action: PowerAction): Promise<PowerResponse> 
   return requestJson<PowerResponse>('/api/v1/power', {
     method: 'POST',
     body: JSON.stringify({ action }),
+  });
+}
+
+export function restartHostService(): Promise<ServiceRestartResponse> {
+  return requestJson<ServiceRestartResponse>('/api/v1/service/restart', {
+    method: 'POST',
+  });
+}
+
+export function fetchDisplayPresets(signal?: AbortSignal): Promise<DisplayPresetsResponse> {
+  return requestJson<DisplayPresetsResponse>('/api/v1/display/presets', { signal });
+}
+
+export function applyDisplayPreset(
+  payload: DisplayPresetRequest,
+): Promise<DisplayPresetsResponse> {
+  return requestJson<DisplayPresetsResponse>('/api/v1/display/preset', {
+    method: 'POST',
+    body: JSON.stringify(payload),
   });
 }

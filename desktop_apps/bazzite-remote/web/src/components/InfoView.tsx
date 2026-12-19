@@ -15,6 +15,7 @@ import {
   ShieldCheck,
   Smartphone,
   Zap,
+  ZoomIn,
 } from 'lucide-react';
 import type { StatusResponse } from '../types';
 
@@ -147,6 +148,12 @@ const GESTURES = [
     desc: 'Opens context menus cleanly anywhere',
     badge: 'Right Click',
     icon: Zap,
+  },
+  {
+    title: 'Pinch (2 Fingers)',
+    desc: 'Zoom & pan the live stream from 1× to 4×',
+    badge: 'Zoom',
+    icon: ZoomIn,
   },
 ];
 
@@ -381,7 +388,7 @@ export function InfoView({
         <section className="rounded-2xl border border-zinc-800 bg-zinc-900/75 p-5 shadow-xl sm:p-6 md:col-span-6">
           <h2 className="text-sm font-semibold text-zinc-100">Profile Comparison</h2>
           <p className="mt-0.5 text-xs text-zinc-400">
-            Desktop favors battery &amp; text clarity; Gaming raises motion headroom.
+            Three tiers balance battery, bandwidth, and frame rate smoothness.
           </p>
 
           <div className="mt-5 space-y-5 text-xs">
@@ -394,19 +401,28 @@ export function InfoView({
               <div className="space-y-2">
                 <div>
                   <div className="mb-1 flex justify-between text-[11px]">
-                    <span className="text-emerald-300">Desktop</span>
+                    <span className="text-zinc-300">Performance</span>
                     <span className="font-mono tabular-nums text-zinc-300">30 FPS (33.3 ms)</span>
                   </div>
-                  <div className="h-2.5 overflow-hidden rounded-full bg-zinc-950">
-                    <div className="h-full w-1/2 rounded-full bg-emerald-500" />
+                  <div className="h-2 overflow-hidden rounded-full bg-zinc-950">
+                    <div className="h-full w-1/2 rounded-full bg-zinc-400" />
                   </div>
                 </div>
                 <div>
                   <div className="mb-1 flex justify-between text-[11px]">
-                    <span className="text-sky-300">Gaming</span>
-                    <span className="font-mono tabular-nums text-zinc-300">60 FPS+ (16.7 ms)</span>
+                    <span className="text-emerald-300">Standard</span>
+                    <span className="font-mono tabular-nums text-zinc-300">60 FPS (16.7 ms)</span>
                   </div>
-                  <div className="h-2.5 overflow-hidden rounded-full bg-zinc-950">
+                  <div className="h-2 overflow-hidden rounded-full bg-zinc-950">
+                    <div className="h-full w-[85%] rounded-full bg-emerald-500" />
+                  </div>
+                </div>
+                <div>
+                  <div className="mb-1 flex justify-between text-[11px]">
+                    <span className="text-sky-300">Quality</span>
+                    <span className="font-mono tabular-nums text-zinc-300">60+ FPS (Display max)</span>
+                  </div>
+                  <div className="h-2 overflow-hidden rounded-full bg-zinc-950">
                     <div className="h-full w-full rounded-full bg-sky-400" />
                   </div>
                 </div>
@@ -422,19 +438,28 @@ export function InfoView({
               <div className="space-y-2">
                 <div>
                   <div className="mb-1 flex justify-between text-[11px]">
-                    <span className="text-emerald-300">Desktop</span>
-                    <span className="font-mono tabular-nums text-zinc-300">6 Mbps</span>
+                    <span className="text-zinc-300">Performance</span>
+                    <span className="font-mono tabular-nums text-zinc-300">10 Mbps</span>
                   </div>
-                  <div className="h-2.5 overflow-hidden rounded-full bg-zinc-950">
-                    <div className="h-full w-[24%] rounded-full bg-emerald-500" />
+                  <div className="h-2 overflow-hidden rounded-full bg-zinc-950">
+                    <div className="h-full w-[20%] rounded-full bg-zinc-400" />
                   </div>
                 </div>
                 <div>
                   <div className="mb-1 flex justify-between text-[11px]">
-                    <span className="text-sky-300">Gaming</span>
+                    <span className="text-emerald-300">Standard</span>
                     <span className="font-mono tabular-nums text-zinc-300">25 Mbps</span>
                   </div>
-                  <div className="h-2.5 overflow-hidden rounded-full bg-zinc-950">
+                  <div className="h-2 overflow-hidden rounded-full bg-zinc-950">
+                    <div className="h-full w-1/2 rounded-full bg-emerald-500" />
+                  </div>
+                </div>
+                <div>
+                  <div className="mb-1 flex justify-between text-[11px]">
+                    <span className="text-sky-300">Quality</span>
+                    <span className="font-mono tabular-nums text-zinc-300">Max (50 Mbps)</span>
+                  </div>
+                  <div className="h-2 overflow-hidden rounded-full bg-zinc-950">
                     <div className="h-full w-full rounded-full bg-sky-400" />
                   </div>
                 </div>
@@ -450,19 +475,28 @@ export function InfoView({
               <div className="space-y-2">
                 <div>
                   <div className="mb-1 flex justify-between text-[11px]">
-                    <span className="text-emerald-300">Desktop</span>
-                    <span className="font-mono tabular-nums text-zinc-300">~2.7 GB/hr</span>
+                    <span className="text-zinc-300">Performance</span>
+                    <span className="font-mono tabular-nums text-zinc-300">~4.5 GB/hr</span>
                   </div>
-                  <div className="h-2.5 overflow-hidden rounded-full bg-zinc-950">
-                    <div className="h-full w-[24%] rounded-full bg-emerald-500" />
+                  <div className="h-2 overflow-hidden rounded-full bg-zinc-950">
+                    <div className="h-full w-[20%] rounded-full bg-zinc-400" />
                   </div>
                 </div>
                 <div>
                   <div className="mb-1 flex justify-between text-[11px]">
-                    <span className="text-sky-300">Gaming</span>
+                    <span className="text-emerald-300">Standard</span>
                     <span className="font-mono tabular-nums text-zinc-300">~11.2 GB/hr</span>
                   </div>
-                  <div className="h-2.5 overflow-hidden rounded-full bg-zinc-950">
+                  <div className="h-2 overflow-hidden rounded-full bg-zinc-950">
+                    <div className="h-full w-1/2 rounded-full bg-emerald-500" />
+                  </div>
+                </div>
+                <div>
+                  <div className="mb-1 flex justify-between text-[11px]">
+                    <span className="text-sky-300">Quality</span>
+                    <span className="font-mono tabular-nums text-zinc-300">~22.5 GB/hr</span>
+                  </div>
+                  <div className="h-2 overflow-hidden rounded-full bg-zinc-950">
                     <div className="h-full w-full rounded-full bg-sky-400" />
                   </div>
                 </div>
@@ -562,7 +596,7 @@ export function InfoView({
           </span>
         </div>
 
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {GESTURES.map((g) => {
             const Icon = g.icon;
             return (

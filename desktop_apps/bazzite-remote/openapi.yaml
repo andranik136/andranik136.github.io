@@ -210,6 +210,66 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/service/restart:
+    post:
+      tags: [Service]
+      summary: Restart the Remote Desktop API and tray services
+      responses:
+        "202":
+          description: Service restart scheduled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServiceRestartResponse"
+        "501":
+          description: systemctl is not available on this host
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/display/presets:
+    get:
+      tags: [Display]
+      summary: List available host display aspect-ratio presets
+      responses:
+        "200":
+          description: Current display state and supported presets
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DisplayPresetsResponse"
+
+  /api/v1/display/preset:
+    post:
+      tags: [Display]
+      summary: Apply a host display aspect-ratio preset or toggle auto-restore
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DisplayPresetRequest"
+      responses:
+        "200":
+          description: Updated display state and presets
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DisplayPresetsResponse"
+        "400":
+          description: Unsupported preset
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Failed to change host display mode
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
 components:
   schemas:
     GpuInfo:
@@ -266,7 +326,7 @@ components:
       properties:
         id:
           type: string
-          enum: [desktop, gaming]
+          enum: [performance, standard, quality]
         label:
           type: string
         fps:
@@ -308,7 +368,8 @@ components:
           $ref: "#/components/schemas/TailscaleInfo"
         default_profile:
           type: string
-          const: desktop
+          enum: [performance, standard, quality]
+          default: standard
         profiles:
           type: array
           items:
@@ -450,6 +511,84 @@ components:
           enum: [suspend, reboot]
         message:
           type: string
+
+    ServiceRestartResponse:
+      type: object
+      required:
+        - ok
+        - message
+      properties:
+        ok:
+          type: boolean
+        message:
+          type: string
+
+    DisplayPresetInfo:
+      type: object
+      required:
+        - id
+        - label
+        - aspect_label
+        - width
+        - height
+        - rotation
+        - scale
+      properties:
+        id:
+          type: string
+          enum: [native, ipad, iphone_landscape, iphone_portrait]
+        label:
+          type: string
+        aspect_label:
+          type: string
+        width:
+          type: integer
+        height:
+          type: integer
+        rotation:
+          type: string
+          enum: [none, left, right, inverted]
+        scale:
+          type: number
+
+    DisplayPresetsResponse:
+      type: object
+      required:
+        - available
+        - active_preset
+        - auto_restore
+        - presets
+      properties:
+        available:
+          type: boolean
+        output_name:
+          type: [string, "null"]
+        current_width:
+          type: [integer, "null"]
+        current_height:
+          type: [integer, "null"]
+        current_scale:
+          type: [number, "null"]
+        current_rotation:
+          type: [string, "null"]
+        active_preset:
+          type: string
+          enum: [native, ipad, iphone_landscape, iphone_portrait, custom]
+        auto_restore:
+          type: boolean
+        presets:
+          type: array
+          items:
+            $ref: "#/components/schemas/DisplayPresetInfo"
+
+    DisplayPresetRequest:
+      type: object
+      properties:
+        preset:
+          type: [string, "null"]
+          enum: [native, ipad, iphone_landscape, iphone_portrait, null]
+        auto_restore:
+          type: [boolean, "null"]
 
     ErrorResponse:
       type: object

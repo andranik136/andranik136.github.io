@@ -13,20 +13,30 @@ import {
   ChevronDown,
   ChevronUp,
   Clipboard,
-  Gamepad2,
+  Gauge,
   Hand,
   Keyboard,
   Loader2,
   Maximize2,
   Minimize2,
+  Minus,
   Monitor,
   MousePointer2,
+  Plus,
   PowerOff,
   RefreshCw,
+  RotateCcw,
   SlidersHorizontal,
+  Sparkles,
 } from 'lucide-react';
-import { ApiError, switchSession } from '../api';
-import type { SessionMode, StreamProfile, StreamProfileId } from '../types';
+import { ApiError, applyDisplayPreset, fetchDisplayPresets, switchSession } from '../api';
+import type {
+  DisplayPresetId,
+  DisplayPresetsResponse,
+  SessionMode,
+  StreamProfile,
+  StreamProfileId,
+} from '../types';
 
 interface StreamViewerProps {
   profile: StreamProfile;
@@ -58,8 +68,20 @@ const TRACKPAD_MOVE_THRESHOLD_PX = 4;
 const SINGLE_TAP_MAX_MS = 260;
 const TWO_FINGER_TAP_MAX_MS = 300;
 const TAP_DRAG_WINDOW_MS = 280;
+const ZOOM_MIN = 1.0;
+const ZOOM_MAX = 4.0;
+const TWO_FINGER_DECIDE_PX = 12;
 
 type TouchInteractionMode = 'trackpad' | 'direct';
+type TwoFingerMode = 'undecided' | 'pinch' | 'scroll';
+
+interface ViewTransform {
+  zoom: number;
+  panX: number;
+  panY: number;
+}
+
+const DEFAULT_VIEW_TRANSFORM: ViewTransform = { zoom: 1, panX: 0, panY: 0 };
 
 interface TrackpadPrefs {
   sensitivity: number;
@@ -99,6 +121,13 @@ interface TrackpadGestureState {
   startTime: number;
   lastTapTime: number;
   dragLockActive: boolean;
+  twoFingerMode: TwoFingerMode;
+  pinchStartDist: number;
+  pinchStartMidX: number;
+  pinchStartMidY: number;
+  pinchStartZoom: number;
+  pinchStartPanX: number;
+  pinchStartPanY: number;
 }
 
 function getNormalizedVideoCoords(
@@ -175,6 +204,10 @@ export function StreamViewer({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [switchingSession, setSwitchingSession] = useState(false);
   const [toast, setToast] = useState<{ message: string; tone: 'info' | 'error' } | null>(null);
+  const [viewTransform, setViewTransform] = useState<ViewTransform>(DEFAULT_VIEW_TRANSFORM);
+  const viewTransformRef = useRef<ViewTransform>(DEFAULT_VIEW_TRANSFORM);
+  const [displayInfo, setDisplayInfo] = useState<DisplayPresetsResponse | null>(null);
+  const [displayBusy, setDisplayBusy] = useState<DisplayPresetId | 'restore' | null>(null);
 
   const activeTouchesRef = useRef<
     Map<number, { x: number; y: number; startX: number; startY: number; time: number }>
@@ -185,9 +218,107 @@ export function StreamViewer({
     startTime: 0,
     lastTapTime: 0,
     dragLockActive: false,
+    twoFingerMode: 'undecided',
+    pinchStartDist: 0,
+    pinchStartMidX: 0,
+    pinchStartMidY: 0,
+    pinchStartZoom: 1,
+    pinchStartPanX: 0,
+    pinchStartPanY: 0,
   });
 
-  const isGamingProfile = profile.id === 'gaming';
+  const clampTransform = useCallback((zoom: number, panX: number, panY: number): ViewTransform => {
+    const clampedZoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, zoom));
+    if (clampedZoom <= 1.03) {
+      return DEFAULT_VIEW_TRANSFORM;
+    }
+    const rect = containerRef.current?.getBoundingClientRect();
+    const maxPanX = rect ? (rect.width * (clampedZoom - 1)) / 2 : 0;
+    const maxPanY = rect ? (rect.height * (clampedZoom - 1)) / 2 : 0;
+    return {
+      zoom: Math.round(clampedZoom * 100) / 100,
+      panX: Math.max(-maxPanX, Math.min(maxPanX, panX)),
+      panY: Math.max(-maxPanY, Math.min(maxPanY, panY)),
+    };
+  }, []);
+
+  const updateTransform = useCallback((next: ViewTransform) => {
+    viewTransformRef.current = next;
+    setViewTransform(next);
+  }, []);
+
+  const resetZoom = useCallback(() => {
+    updateTransform(DEFAULT_VIEW_TRANSFORM);
+  }, [updateTransform]);
+
+  const adjustZoom = useCallback(
+    (delta: number) => {
+      const curr = viewTransformRef.current;
+      const nextZoom = Math.round(Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, curr.zoom + delta)) * 10) / 10;
+      const scaleRatio = curr.zoom > 0 ? nextZoom / curr.zoom : 1;
+      updateTransform(clampTransform(nextZoom, curr.panX * scaleRatio, curr.panY * scaleRatio));
+    },
+    [clampTransform, updateTransform],
+  );
+
+  // Load host display aspect-ratio presets once per viewer session.
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchDisplayPresets(controller.signal)
+      .then((data) => {
+        if (!controller.signal.aborted) {
+          setDisplayInfo(data);
+        }
+      })
+      .catch(() => {
+        // Ignore silently if unavailable.
+      });
+    return () => controller.abort();
+  }, []);
+
+  const handleSelectDisplayPreset = async (presetId: DisplayPresetId) => {
+    if (displayBusy) return;
+    setDisplayBusy(presetId);
+    clearHideTimer();
+    try {
+      const updated = await applyDisplayPreset({ preset: presetId });
+      setDisplayInfo(updated);
+      resetZoom();
+      const matched = updated.presets.find((p) => p.id === presetId);
+      showToast(
+        matched
+          ? `Host display set to ${matched.label} (${matched.width}×${matched.height})`
+          : `Host display updated.`,
+      );
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.message : 'Unable to change host display.', 'error');
+    } finally {
+      setDisplayBusy(null);
+    }
+  };
+
+  const handleToggleAutoRestore = async () => {
+    if (!displayInfo || displayBusy) return;
+    setDisplayBusy('restore');
+    clearHideTimer();
+    try {
+      const updated = await applyDisplayPreset({ auto_restore: !displayInfo.auto_restore });
+      setDisplayInfo(updated);
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.message : 'Unable to update restore setting.', 'error');
+    } finally {
+      setDisplayBusy(null);
+    }
+  };
+
+const TIER_CYCLE_ORDER: StreamProfileId[] = ['performance', 'standard', 'quality'];
+const isQualityTier = profile.id === 'quality';
+  const tierFpsLabel = isQualityTier
+    ? profile.fps > 60
+      ? `${profile.fps} FPS`
+      : '60+ FPS'
+    : `${profile.fps} FPS`;
+  const tierBitrateLabel = isQualityTier ? 'Max Mbps' : `${profile.bitrate_mbps} Mbps`;
 
   const sendInput = useCallback((payload: Record<string, unknown>) => {
     const dc = dcRef.current;
@@ -426,64 +557,108 @@ export function StreamViewer({
     return () => document.removeEventListener('fullscreenchange', onFullscreenChange);
   }, []);
 
-  useEffect(() => {
-    const onPointerMove = (event: PointerEvent) => {
-      if (event.clientY <= 110 && event.pointerType !== 'touch') {
-        revealToolbar();
-      }
-    };
-    window.addEventListener('pointermove', onPointerMove, { passive: true });
-    return () => window.removeEventListener('pointermove', onPointerMove);
-  }, [revealToolbar]);
+  // Keep pointer auto-reveal restricted to the dedicated top-edge strip so hovering/tapping
+  // collapsed dock buttons (Keyboard, Reset Zoom) never expands the toolbar under the cursor.
 
   // Input event handlers: Trackpad gestures (default) or Direct Touch on touch screens;
-  // desktop mouse/pen always uses direct normalized coordinates (zero virtual gamepads).
+  // 2-finger pinch zooms (1x-4x) & pans in BOTH modes, while 2-finger drag at 1x scrolls in Trackpad mode.
+  // Desktop mouse/pen always uses direct normalized coordinates (zero virtual gamepads).
   const handlePointerMove = (event: ReactPointerEvent<HTMLVideoElement>) => {
     const video = videoRef.current;
     if (!video) return;
 
-    if (event.pointerType === 'touch' && touchMode === 'trackpad') {
+    if (event.pointerType === 'touch') {
       const touches = activeTouchesRef.current;
       const prev = touches.get(event.pointerId);
-      if (!prev) return;
+      if (prev) {
+        const now = performance.now();
+        const dx = event.clientX - prev.x;
+        const dy = event.clientY - prev.y;
+        const dt = Math.max(4, Math.min(80, now - prev.time));
+        touches.set(event.pointerId, { ...prev, x: event.clientX, y: event.clientY, time: now });
 
-      const now = performance.now();
-      const dx = event.clientX - prev.x;
-      const dy = event.clientY - prev.y;
-      const dt = Math.max(4, Math.min(80, now - prev.time));
-      const next = { ...prev, x: event.clientX, y: event.clientY, time: now };
-      touches.set(event.pointerId, next);
+        const gesture = gestureRef.current;
+        if (touches.size === 2) {
+          const pts = Array.from(touches.values());
+          const p0 = pts[0];
+          const p1 = pts[1];
+          const currDist = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+          const currMidX = (p0.x + p1.x) / 2;
+          const currMidY = (p0.y + p1.y) / 2;
+          const distDelta = Math.abs(currDist - gesture.pinchStartDist);
+          const midDelta = Math.hypot(
+            currMidX - gesture.pinchStartMidX,
+            currMidY - gesture.pinchStartMidY,
+          );
 
-      const gesture = gestureRef.current;
-      if (touches.size === 1) {
-        const totalDist = Math.hypot(event.clientX - prev.startX, event.clientY - prev.startY);
-        if (totalDist > TRACKPAD_MOVE_THRESHOLD_PX) {
-          gesture.moved = true;
+          if (gesture.twoFingerMode === 'undecided') {
+            if (
+              distDelta >= TWO_FINGER_DECIDE_PX &&
+              (distDelta > midDelta * 0.65 ||
+                gesture.pinchStartZoom > 1.02 ||
+                touchMode === 'direct')
+            ) {
+              gesture.twoFingerMode = 'pinch';
+              gesture.moved = true;
+            } else if (midDelta >= TWO_FINGER_DECIDE_PX) {
+              gesture.twoFingerMode =
+                gesture.pinchStartZoom > 1.02 || touchMode === 'direct' ? 'pinch' : 'scroll';
+              gesture.moved = true;
+            }
+          }
+
+          if (gesture.twoFingerMode === 'pinch') {
+            const containerRect = containerRef.current?.getBoundingClientRect();
+            const centerX = containerRect ? containerRect.left + containerRect.width / 2 : 0;
+            const centerY = containerRect ? containerRect.top + containerRect.height / 2 : 0;
+            const startZoom = gesture.pinchStartZoom;
+            const rawZoom = startZoom * (currDist / Math.max(1, gesture.pinchStartDist));
+            const nextZoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, rawZoom));
+            const ratio = nextZoom / Math.max(0.01, startZoom);
+            const anchorX = gesture.pinchStartMidX - centerX;
+            const anchorY = gesture.pinchStartMidY - centerY;
+            const nextPanX =
+              currMidX - centerX - (anchorX - gesture.pinchStartPanX) * ratio;
+            const nextPanY =
+              currMidY - centerY - (anchorY - gesture.pinchStartPanY) * ratio;
+            updateTransform(clampTransform(nextZoom, nextPanX, nextPanY));
+            return;
+          }
+
+          if (gesture.twoFingerMode === 'scroll') {
+            if (dx !== 0 || dy !== 0) {
+              // Divide by 2 so both pointers' move events average to natural 2-finger scroll.
+              sendInput({
+                kind: 'wheel',
+                dx: -dx * TRACKPAD_SCROLL_SENSITIVITY * 0.5,
+                dy: -dy * TRACKPAD_SCROLL_SENSITIVITY * 0.5,
+              });
+            }
+            return;
+          }
+          return;
         }
-        if (gesture.moved && (dx !== 0 || dy !== 0)) {
-          const speed = Math.hypot(dx, dy) / dt;
-          const accelGain = trackpadPrefs.acceleration
-            ? 0.75 + Math.min(2.6, Math.pow(speed, 1.25) * 1.45)
-            : 1.0;
-          const scale = trackpadPrefs.sensitivity * accelGain;
-          sendInput({
-            kind: 'move_rel',
-            dx: dx * scale,
-            dy: dy * scale,
-          });
-        }
-      } else if (touches.size === 2) {
-        gesture.moved = true;
-        if (dx !== 0 || dy !== 0) {
-          // Divide by 2 so both pointers' move events average to natural 2-finger scroll.
-          sendInput({
-            kind: 'wheel',
-            dx: -dx * TRACKPAD_SCROLL_SENSITIVITY * 0.5,
-            dy: -dy * TRACKPAD_SCROLL_SENSITIVITY * 0.5,
-          });
+
+        if (touchMode === 'trackpad' && touches.size === 1) {
+          const totalDist = Math.hypot(event.clientX - prev.startX, event.clientY - prev.startY);
+          if (totalDist > TRACKPAD_MOVE_THRESHOLD_PX) {
+            gesture.moved = true;
+          }
+          if (gesture.moved && (dx !== 0 || dy !== 0)) {
+            const speed = Math.hypot(dx, dy) / dt;
+            const accelGain = trackpadPrefs.acceleration
+              ? 0.75 + Math.min(2.6, Math.pow(speed, 1.25) * 1.45)
+              : 1.0;
+            const scale = trackpadPrefs.sensitivity * accelGain;
+            sendInput({
+              kind: 'move_rel',
+              dx: dx * scale,
+              dy: dy * scale,
+            });
+          }
+          return;
         }
       }
-      return;
     }
 
     const coords = getNormalizedVideoCoords(video, event.clientX, event.clientY);
@@ -497,7 +672,7 @@ export function StreamViewer({
     if (!video) return;
     video.focus();
 
-    if (event.pointerType === 'touch' && touchMode === 'trackpad') {
+    if (event.pointerType === 'touch') {
       try {
         video.setPointerCapture(event.pointerId);
       } catch {
@@ -511,7 +686,8 @@ export function StreamViewer({
         gesture.maxFingers = 1;
         gesture.moved = false;
         gesture.startTime = now;
-        if (now - gesture.lastTapTime <= TAP_DRAG_WINDOW_MS) {
+        gesture.twoFingerMode = 'undecided';
+        if (touchMode === 'trackpad' && now - gesture.lastTapTime <= TAP_DRAG_WINDOW_MS) {
           gesture.dragLockActive = true;
           sendInput({ kind: 'button', button: 0, pressed: true });
         } else {
@@ -519,7 +695,7 @@ export function StreamViewer({
         }
       } else {
         gesture.maxFingers = Math.max(gesture.maxFingers, touches.size + 1);
-        if (gesture.dragLockActive) {
+        if (gesture.dragLockActive || touchMode === 'direct') {
           gesture.dragLockActive = false;
           sendInput({ kind: 'button', button: 0, pressed: false });
         }
@@ -532,7 +708,24 @@ export function StreamViewer({
         startY: event.clientY,
         time: now,
       });
-      return;
+
+      if (touches.size === 2) {
+        const pts = Array.from(touches.values());
+        const p0 = pts[0];
+        const p1 = pts[1];
+        gesture.twoFingerMode = 'undecided';
+        gesture.pinchStartDist = Math.max(1, Math.hypot(p1.x - p0.x, p1.y - p0.y));
+        gesture.pinchStartMidX = (p0.x + p1.x) / 2;
+        gesture.pinchStartMidY = (p0.y + p1.y) / 2;
+        gesture.pinchStartZoom = viewTransformRef.current.zoom;
+        gesture.pinchStartPanX = viewTransformRef.current.panX;
+        gesture.pinchStartPanY = viewTransformRef.current.panY;
+        return;
+      }
+
+      if (touchMode === 'trackpad') {
+        return;
+      }
     }
 
     const coords = getNormalizedVideoCoords(video, event.clientX, event.clientY);
@@ -543,28 +736,51 @@ export function StreamViewer({
   };
 
   const handlePointerUp = (event: ReactPointerEvent<HTMLVideoElement>) => {
-    if (event.pointerType === 'touch' && touchMode === 'trackpad') {
+    if (event.pointerType === 'touch') {
       const touches = activeTouchesRef.current;
       const gesture = gestureRef.current;
       touches.delete(event.pointerId);
 
+      if (touches.size < 2 && gesture.twoFingerMode === 'pinch') {
+        if (viewTransformRef.current.zoom < 1.06) {
+          resetZoom();
+        }
+      }
+
       if (touches.size === 0) {
         const elapsed = performance.now() - gesture.startTime;
-        if (gesture.dragLockActive) {
-          gesture.dragLockActive = false;
-          gesture.lastTapTime = 0;
-          sendInput({ kind: 'button', button: 0, pressed: false });
-        } else if (!gesture.moved && gesture.maxFingers === 1 && elapsed < SINGLE_TAP_MAX_MS) {
-          gesture.lastTapTime = performance.now();
-          sendInput({ kind: 'button', button: 0, pressed: true });
-          sendInput({ kind: 'button', button: 0, pressed: false });
-        } else if (!gesture.moved && gesture.maxFingers === 2 && elapsed < TWO_FINGER_TAP_MAX_MS) {
-          gesture.lastTapTime = 0;
-          sendInput({ kind: 'button', button: 2, pressed: true });
-          sendInput({ kind: 'button', button: 2, pressed: false });
+        if (touchMode === 'trackpad') {
+          if (gesture.dragLockActive) {
+            gesture.dragLockActive = false;
+            gesture.lastTapTime = 0;
+            sendInput({ kind: 'button', button: 0, pressed: false });
+          } else if (
+            gesture.twoFingerMode === 'undecided' &&
+            !gesture.moved &&
+            gesture.maxFingers === 1 &&
+            elapsed < SINGLE_TAP_MAX_MS
+          ) {
+            gesture.lastTapTime = performance.now();
+            sendInput({ kind: 'button', button: 0, pressed: true });
+            sendInput({ kind: 'button', button: 0, pressed: false });
+          } else if (
+            gesture.twoFingerMode === 'undecided' &&
+            !gesture.moved &&
+            gesture.maxFingers === 2 &&
+            elapsed < TWO_FINGER_TAP_MAX_MS
+          ) {
+            gesture.lastTapTime = 0;
+            sendInput({ kind: 'button', button: 2, pressed: true });
+            sendInput({ kind: 'button', button: 2, pressed: false });
+          }
+        } else {
+          sendInput({ kind: 'button', button: event.button, pressed: false });
         }
         gesture.maxFingers = 0;
         gesture.moved = false;
+        gesture.twoFingerMode = 'undecided';
+      } else if (touches.size < 2) {
+        gesture.twoFingerMode = 'undecided';
       }
       return;
     }
@@ -575,14 +791,21 @@ export function StreamViewer({
   const handlePointerCancel = (event: ReactPointerEvent<HTMLVideoElement>) => {
     if (event.pointerType === 'touch') {
       activeTouchesRef.current.delete(event.pointerId);
+      const gesture = gestureRef.current;
+      if (activeTouchesRef.current.size < 2 && gesture.twoFingerMode === 'pinch') {
+        if (viewTransformRef.current.zoom < 1.06) {
+          resetZoom();
+        }
+        gesture.twoFingerMode = 'undecided';
+      }
       if (activeTouchesRef.current.size === 0) {
-        const gesture = gestureRef.current;
         if (gesture.dragLockActive) {
           gesture.dragLockActive = false;
           sendInput({ kind: 'button', button: 0, pressed: false });
         }
         gesture.maxFingers = 0;
         gesture.moved = false;
+        gesture.twoFingerMode = 'undecided';
       }
     }
   };
@@ -684,7 +907,8 @@ export function StreamViewer({
   };
 
   const handleToggleProfile = () => {
-    const targetId: StreamProfileId = isGamingProfile ? 'desktop' : 'gaming';
+    const idx = TIER_CYCLE_ORDER.indexOf(profile.id);
+    const targetId = TIER_CYCLE_ORDER[(idx + 1) % TIER_CYCLE_ORDER.length];
     const nextProfile = profiles.find((item) => item.id === targetId);
     onProfileChange(targetId);
     const ws = wsRef.current;
@@ -693,7 +917,15 @@ export function StreamViewer({
     }
     revealToolbar();
     if (nextProfile) {
-      showToast(`${nextProfile.label} (${nextProfile.fps} FPS · ${nextProfile.bitrate_mbps} Mbps)`);
+      const fpsText =
+        nextProfile.id === 'quality'
+          ? nextProfile.fps > 60
+            ? `${nextProfile.fps} FPS`
+            : '60+ FPS'
+          : `${nextProfile.fps} FPS`;
+      const bitrateText =
+        nextProfile.id === 'quality' ? 'Max Mbps' : `${nextProfile.bitrate_mbps} Mbps`;
+      showToast(`${nextProfile.label} (${fpsText} · ${bitrateText})`);
     }
   };
 
@@ -798,18 +1030,20 @@ export function StreamViewer({
       <div
         className="safe-top-offset safe-px pointer-events-none fixed inset-x-0 z-40 flex flex-col items-center gap-2"
         onMouseEnter={() => {
-          setToolbarPinned(true);
-          clearHideTimer();
-          setToolbarExpanded(true);
+          if (toolbarExpanded) {
+            setToolbarPinned(true);
+            clearHideTimer();
+          }
         }}
         onMouseLeave={() => {
           setToolbarPinned(false);
           scheduleCollapse();
         }}
         onFocus={() => {
-          setToolbarPinned(true);
-          clearHideTimer();
-          setToolbarExpanded(true);
+          if (toolbarExpanded) {
+            setToolbarPinned(true);
+            clearHideTimer();
+          }
         }}
         onBlur={(event) => {
           if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
@@ -826,24 +1060,23 @@ export function StreamViewer({
             <button
               type="button"
               onClick={handleToggleProfile}
-              title="Toggle between Desktop (30 FPS / 6 Mbps) and Gaming (60 FPS+ / 25 Mbps)"
+              title="Cycle quality tier: Performance (30 FPS) → Standard (60 FPS) → Quality (60+ FPS / Max)"
               className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition ${
-                isGamingProfile
-                  ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40 hover:bg-emerald-500/30'
-                  : 'bg-zinc-800 text-zinc-100 ring-1 ring-zinc-700 hover:bg-zinc-700'
+                profile.id === 'quality'
+                  ? 'bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/40 hover:bg-sky-500/30'
+                  : profile.id === 'standard'
+                    ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40 hover:bg-emerald-500/30'
+                    : 'bg-zinc-800 text-zinc-100 ring-1 ring-zinc-700 hover:bg-zinc-700'
               }`}
             >
-              {isGamingProfile ? (
-                <>
-                  <Gamepad2 className="h-3.5 w-3.5" />
-                  <span>60 FPS+</span>
-                </>
+              {profile.id === 'quality' ? (
+                <Sparkles className="h-3.5 w-3.5" />
+              ) : profile.id === 'standard' ? (
+                <Monitor className="h-3.5 w-3.5" />
               ) : (
-                <>
-                  <Monitor className="h-3.5 w-3.5" />
-                  <span>30 FPS</span>
-                </>
+                <Gauge className="h-3.5 w-3.5" />
               )}
+              <span>{tierFpsLabel}</span>
             </button>
 
             <button
@@ -1011,11 +1244,15 @@ export function StreamViewer({
             >
               <span
                 className={`h-1.5 w-1.5 rounded-full ${
-                  isGamingProfile ? 'bg-emerald-400' : 'bg-zinc-400'
+                  profile.id === 'quality'
+                    ? 'bg-sky-400'
+                    : profile.id === 'standard'
+                      ? 'bg-emerald-400'
+                      : 'bg-zinc-400'
                 }`}
                 aria-hidden="true"
               />
-              <span>{liveStats.fps ?? profile.fps} FPS</span>
+              <span>{liveStats.fps !== null ? `${liveStats.fps} FPS` : tierFpsLabel}</span>
               <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
             </button>
 
@@ -1033,68 +1270,202 @@ export function StreamViewer({
             >
               <Keyboard className="h-4 w-4" />
             </button>
+
+            {viewTransform.zoom > 1.02 && (
+              <button
+                type="button"
+                onClick={resetZoom}
+                aria-label={`Reset zoom (${viewTransform.zoom.toFixed(1)}×)`}
+                title="Reset zoom to 1×"
+                className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 font-mono text-[11px] font-semibold tabular-nums text-emerald-300 shadow-lg backdrop-blur-md transition hover:bg-emerald-500/25"
+              >
+                <span>{viewTransform.zoom.toFixed(1)}×</span>
+                <RotateCcw className="h-3 w-3" />
+              </button>
+            )}
           </div>
         )}
 
         {toolbarExpanded && showPointerSettings && (
           <div
             role="group"
-            aria-label="Trackpad cursor settings"
-            className="pointer-events-auto w-full max-w-xs rounded-2xl border border-zinc-700/70 bg-zinc-900/95 p-3.5 shadow-2xl backdrop-blur-md"
+            aria-label="Display, zoom, and trackpad settings"
+            className="pointer-events-auto max-h-[75dvh] w-full max-w-sm overflow-y-auto rounded-2xl border border-zinc-700/70 bg-zinc-900/95 p-3.5 shadow-2xl backdrop-blur-md"
           >
-            <div className="flex items-center justify-between gap-3">
-              <label
-                htmlFor="trackpad-sensitivity-slider"
-                className="text-xs font-medium text-zinc-200"
-              >
-                Sensitivity
-              </label>
-              <span className="font-mono text-xs font-semibold tabular-nums text-emerald-300">
-                {trackpadPrefs.sensitivity.toFixed(1)}×
-              </span>
-            </div>
-            <input
-              id="trackpad-sensitivity-slider"
-              type="range"
-              min={TRACKPAD_SENSITIVITY_MIN}
-              max={TRACKPAD_SENSITIVITY_MAX}
-              step={0.1}
-              value={trackpadPrefs.sensitivity}
-              onChange={(event) => {
-                const next = clampSensitivity(Number(event.target.value));
-                setTrackpadPrefs((prev) => ({ ...prev, sensitivity: next }));
-              }}
-              className="mt-2 h-1.5 w-full cursor-pointer appearance-none rounded-full bg-zinc-700 accent-emerald-400"
-            />
-            <div className="mt-1 flex justify-between font-mono text-[10px] text-zinc-500">
-              <span>{TRACKPAD_SENSITIVITY_MIN.toFixed(1)}×</span>
-              <span>Default 1.5×</span>
-              <span>{TRACKPAD_SENSITIVITY_MAX.toFixed(1)}×</span>
+            {/* Section 1: Host Screen Fit */}
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-zinc-100">Host Screen Fit</span>
+                {displayInfo?.current_width && displayInfo?.current_height && (
+                  <span className="font-mono text-[10px] tabular-nums text-zinc-400">
+                    {displayInfo.current_width}×{displayInfo.current_height}
+                  </span>
+                )}
+              </div>
+
+              {displayInfo?.available && displayInfo.presets.length > 0 ? (
+                <>
+                  <div className="mt-2 grid grid-cols-2 gap-1.5">
+                    {displayInfo.presets.map((preset) => {
+                      const isActive = displayInfo.active_preset === preset.id;
+                      const isBusy = displayBusy === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          disabled={displayBusy !== null}
+                          onClick={() => void handleSelectDisplayPreset(preset.id)}
+                          aria-pressed={isActive}
+                          className={`flex flex-col items-start rounded-xl border px-2.5 py-2 text-left transition disabled:opacity-60 ${
+                            isActive
+                              ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
+                              : 'border-zinc-700/70 bg-zinc-950/60 text-zinc-200 hover:border-zinc-600 hover:bg-zinc-800/80'
+                          }`}
+                        >
+                          <div className="flex w-full items-center justify-between gap-1">
+                            <span className="text-[11px] font-semibold">{preset.label}</span>
+                            {isBusy ? (
+                              <Loader2 className="h-3 w-3 animate-spin text-emerald-400" />
+                            ) : (
+                              <span
+                                className={`font-mono text-[10px] ${
+                                  isActive ? 'text-emerald-300' : 'text-zinc-500'
+                                }`}
+                              >
+                                {preset.aspect_label}
+                              </span>
+                            )}
+                          </div>
+                          <span className="mt-0.5 font-mono text-[10px] tabular-nums text-zinc-400">
+                            {preset.width}×{preset.height}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="mt-2.5 flex items-center justify-between gap-3">
+                    <span className="text-[11px] text-zinc-300">Restore on disconnect</span>
+                    <button
+                      type="button"
+                      disabled={displayBusy !== null}
+                      aria-pressed={displayInfo.auto_restore}
+                      onClick={() => void handleToggleAutoRestore()}
+                      className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition disabled:opacity-60 ${
+                        displayInfo.auto_restore
+                          ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40 hover:bg-emerald-500/30'
+                          : 'bg-zinc-800 text-zinc-400 ring-1 ring-zinc-700 hover:bg-zinc-700 hover:text-zinc-200'
+                      }`}
+                    >
+                      {displayInfo.auto_restore ? 'On' : 'Off'}
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <p className="mt-1.5 text-[11px] text-zinc-500">
+                  {displayInfo === null
+                    ? 'Checking host display presets…'
+                    : 'Host display presets unavailable on this session.'}
+                </p>
+              )}
             </div>
 
-            <div className="mt-3 flex items-center justify-between gap-3 border-t border-zinc-800 pt-3">
-              <span className="text-xs font-medium text-zinc-200">Cursor Acceleration</span>
-              <button
-                type="button"
-                aria-pressed={trackpadPrefs.acceleration}
-                onClick={() =>
-                  setTrackpadPrefs((prev) => ({ ...prev, acceleration: !prev.acceleration }))
-                }
-                className={`rounded-full px-3 py-1 text-xs font-medium transition ${
-                  trackpadPrefs.acceleration
-                    ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40 hover:bg-emerald-500/30'
-                    : 'bg-zinc-800 text-zinc-400 ring-1 ring-zinc-700 hover:bg-zinc-700 hover:text-zinc-200'
-                }`}
-              >
-                {trackpadPrefs.acceleration ? 'On' : 'Off'}
-              </button>
+            {/* Section 2: Zoom */}
+            <div className="mt-3 border-t border-zinc-800 pt-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-zinc-100">Zoom</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    aria-label="Zoom out"
+                    disabled={viewTransform.zoom <= ZOOM_MIN + 0.01}
+                    onClick={() => adjustZoom(-0.5)}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-full border border-zinc-700 bg-zinc-800 text-zinc-200 transition hover:bg-zinc-700 disabled:opacity-40"
+                  >
+                    <Minus className="h-3 w-3" />
+                  </button>
+                  <span className="w-10 text-center font-mono text-xs font-semibold tabular-nums text-emerald-300">
+                    {viewTransform.zoom.toFixed(1)}×
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Zoom in"
+                    disabled={viewTransform.zoom >= ZOOM_MAX - 0.01}
+                    onClick={() => adjustZoom(0.5)}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-full border border-zinc-700 bg-zinc-800 text-zinc-200 transition hover:bg-zinc-700 disabled:opacity-40"
+                  >
+                    <Plus className="h-3 w-3" />
+                  </button>
+                  {viewTransform.zoom > 1.02 && (
+                    <button
+                      type="button"
+                      onClick={resetZoom}
+                      className="rounded-full border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] font-medium text-zinc-200 transition hover:bg-zinc-700"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+              </div>
+              <p className="mt-1 text-[10px] text-zinc-500">Pinch with 2 fingers to zoom &amp; pan</p>
             </div>
 
-            {touchMode === 'direct' && (
-              <p className="mt-2.5 text-[11px] leading-snug text-zinc-500">
-                Applies in Trackpad mode.
-              </p>
-            )}
+            {/* Section 3: Trackpad Cursor */}
+            <div className="mt-3 border-t border-zinc-800 pt-3">
+              <div className="flex items-center justify-between gap-3">
+                <label
+                  htmlFor="trackpad-sensitivity-slider"
+                  className="text-xs font-semibold text-zinc-100"
+                >
+                  Trackpad Sensitivity
+                </label>
+                <span className="font-mono text-xs font-semibold tabular-nums text-emerald-300">
+                  {trackpadPrefs.sensitivity.toFixed(1)}×
+                </span>
+              </div>
+              <input
+                id="trackpad-sensitivity-slider"
+                type="range"
+                min={TRACKPAD_SENSITIVITY_MIN}
+                max={TRACKPAD_SENSITIVITY_MAX}
+                step={0.1}
+                value={trackpadPrefs.sensitivity}
+                onChange={(event) => {
+                  const next = clampSensitivity(Number(event.target.value));
+                  setTrackpadPrefs((prev) => ({ ...prev, sensitivity: next }));
+                }}
+                className="mt-2 h-1.5 w-full cursor-pointer appearance-none rounded-full bg-zinc-700 accent-emerald-400"
+              />
+              <div className="mt-1 flex justify-between font-mono text-[10px] text-zinc-500">
+                <span>{TRACKPAD_SENSITIVITY_MIN.toFixed(1)}×</span>
+                <span>Default 1.5×</span>
+                <span>{TRACKPAD_SENSITIVITY_MAX.toFixed(1)}×</span>
+              </div>
+
+              <div className="mt-3 flex items-center justify-between gap-3">
+                <span className="text-xs font-medium text-zinc-200">Cursor Acceleration</span>
+                <button
+                  type="button"
+                  aria-pressed={trackpadPrefs.acceleration}
+                  onClick={() =>
+                    setTrackpadPrefs((prev) => ({ ...prev, acceleration: !prev.acceleration }))
+                  }
+                  className={`rounded-full px-3 py-1 text-xs font-medium transition ${
+                    trackpadPrefs.acceleration
+                      ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40 hover:bg-emerald-500/30'
+                      : 'bg-zinc-800 text-zinc-400 ring-1 ring-zinc-700 hover:bg-zinc-700 hover:text-zinc-200'
+                  }`}
+                >
+                  {trackpadPrefs.acceleration ? 'On' : 'Off'}
+                </button>
+              </div>
+
+              {touchMode === 'direct' && (
+                <p className="mt-2 text-[11px] leading-snug text-zinc-500">
+                  Cursor settings apply in Trackpad mode.
+                </p>
+              )}
+            </div>
           </div>
         )}
 
@@ -1105,7 +1476,7 @@ export function StreamViewer({
           >
             <span>{liveStats.fps ?? profile.fps} fps</span>
             <span className="text-zinc-600">·</span>
-            <span>{liveStats.mbps !== null ? `${liveStats.mbps} Mbps` : `${profile.bitrate_mbps} Mbps`}</span>
+            <span>{liveStats.mbps !== null ? `${liveStats.mbps} Mbps` : tierBitrateLabel}</span>
             <span className="text-zinc-600">·</span>
             <span>{liveStats.codec}</span>
             <span className="text-zinc-600">·</span>
@@ -1146,7 +1517,7 @@ export function StreamViewer({
           )}
           <p className="max-w-md text-sm font-medium">{statusMessage}</p>
           <p className="text-xs text-zinc-500">
-            {profile.label} · {profile.fps} FPS · {profile.bitrate_mbps} Mbps
+            {profile.label} · {tierFpsLabel} · {tierBitrateLabel}
           </p>
           {connectionState === 'error' && (
             <button
@@ -1160,23 +1531,30 @@ export function StreamViewer({
         </div>
       )}
 
-      {/* Native WebRTC video surface — mouse, keyboard & touch only */}
-      <video
-        ref={videoRef}
-        autoPlay
-        playsInline
-        muted
-        tabIndex={0}
-        onPointerMove={handlePointerMove}
-        onPointerDown={handlePointerDown}
-        onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerCancel}
-        onContextMenu={(event) => event.preventDefault()}
-        onWheel={handleWheel}
-        onKeyDown={handleKeyDown}
-        onKeyUp={handleKeyUp}
-        className="h-full w-full flex-1 bg-zinc-950 object-contain outline-none touch-none"
-      />
+      {/* Native WebRTC video surface — mouse, keyboard, trackpad & pinch-to-zoom */}
+      <div className="relative flex min-h-0 flex-1 overflow-hidden bg-zinc-950">
+        <video
+          ref={videoRef}
+          autoPlay
+          playsInline
+          muted
+          tabIndex={0}
+          onPointerMove={handlePointerMove}
+          onPointerDown={handlePointerDown}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerCancel}
+          onContextMenu={(event) => event.preventDefault()}
+          onWheel={handleWheel}
+          onKeyDown={handleKeyDown}
+          onKeyUp={handleKeyUp}
+          style={{
+            transform: `translate3d(${viewTransform.panX}px, ${viewTransform.panY}px, 0) scale(${viewTransform.zoom})`,
+            transformOrigin: 'center center',
+            willChange: 'transform',
+          }}
+          className="h-full w-full flex-1 bg-zinc-950 object-contain outline-none touch-none"
+        />
+      </div>
     </div>
   );
 }

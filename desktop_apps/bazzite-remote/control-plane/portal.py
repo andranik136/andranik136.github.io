@@ -403,6 +403,15 @@ class PortalSession:
                 self._last_error = str(exc)
             raise
 
+    def update_stream_size(self, width: int, height: int) -> None:
+        if width <= 0 or height <= 0:
+            return
+        with self._lock:
+            if self._width != width or self._height != height:
+                logger.info("Updated portal stream size: %sx%s -> %sx%s", self._width, self._height, width, height)
+                self._width = int(width)
+                self._height = int(height)
+
     def pointer_move_abs(self, nx: float, ny: float) -> None:
         with self._lock:
             bus = self._bus

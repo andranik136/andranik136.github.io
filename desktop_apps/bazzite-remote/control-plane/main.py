@@ -21,6 +21,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from display import DisplayManager, DisplayPresetId
 from portal import PortalSession
 from webrtc_streamer import WebRTCPeerSession, detect_gst_encoder
 
@@ -128,7 +129,7 @@ class TailscaleInfo(BaseModel):
 
 
 class StreamProfile(BaseModel):
-    id: Literal["desktop", "gaming"]
+    id: Literal["performance", "standard", "quality"]
     label: str
     fps: int
     bitrate_kbps: int
@@ -144,7 +145,7 @@ class StatusResponse(BaseModel):
     portal: PortalInfo
     active_session: Literal["desktop", "gamemode", "unknown"]
     tailscale: TailscaleInfo
-    default_profile: Literal["desktop"] = "desktop"
+    default_profile: Literal["performance", "standard", "quality"] = "standard"
     profiles: list[StreamProfile]
     timestamp: str
 
@@ -204,46 +205,91 @@ class PowerResponse(BaseModel):
     message: str
 
 
+class ServiceRestartResponse(BaseModel):
+    ok: bool
+    message: str
+
+
+class DisplayPresetInfo(BaseModel):
+    id: DisplayPresetId
+    label: str
+    aspect_label: str
+    width: int
+    height: int
+    rotation: Literal["none", "left", "right", "inverted"]
+    scale: float
+
+
+class DisplayPresetsResponse(BaseModel):
+    available: bool
+    output_name: str | None = None
+    current_width: int | None = None
+    current_height: int | None = None
+    current_scale: float | None = None
+    current_rotation: str | None = None
+    active_preset: DisplayPresetId | Literal["custom"]
+    auto_restore: bool
+    presets: list[DisplayPresetInfo]
+
+
+class DisplayPresetRequest(BaseModel):
+    preset: DisplayPresetId | None = None
+    auto_restore: bool | None = None
+
+
 class ErrorResponse(BaseModel):
     detail: str
 
 
 # ---------------------------------------------------------------------------
-# Shared portal & active WebRTC session state
+# Shared portal, display & active WebRTC session state
 # ---------------------------------------------------------------------------
 
 _portal = PortalSession(_get_portal_token_path())
+_display = DisplayManager(_get_config_dir())
 _active_stream: WebRTCPeerSession | None = None
 _stream_lock = asyncio.Lock()
 
 
 def _default_profiles() -> list[StreamProfile]:
+    quality_fps = _display.get_max_refresh_rate()
     return [
         StreamProfile(
-            id="desktop",
-            label="Desktop",
+            id="performance",
+            label="Performance",
             fps=30,
-            bitrate_kbps=6000,
-            bitrate_mbps=6,
-            is_default=True,
-            description="Sharp text, smooth scrolling, and low battery/bandwidth draw.",
+            bitrate_kbps=10000,
+            bitrate_mbps=10,
+            is_default=False,
+            description="Low bandwidth and battery draw for cellular or everyday work.",
         ),
         StreamProfile(
-            id="gaming",
-            label="High Frame Rate / Gaming",
+            id="standard",
+            label="Standard",
             fps=60,
             bitrate_kbps=25000,
             bitrate_mbps=25,
+            is_default=True,
+            description="Smooth 60 FPS balance of sharpness and responsiveness.",
+        ),
+        StreamProfile(
+            id="quality",
+            label="Quality",
+            fps=quality_fps,
+            bitrate_kbps=50000,
+            bitrate_mbps=50,
             is_default=False,
-            description="60 FPS+ low-latency encoding preset for gaming and motion.",
+            description="Up to 60+ FPS (matches display refresh rate) at maximum bitrate.",
         ),
     ]
 
 
 def _profile_params(profile_id: str) -> tuple[int, int]:
-    if profile_id == "gaming":
-        return 60, 25000
-    return 30, 6000
+    if profile_id in ("performance", "desktop"):
+        return 30, 10000
+    if profile_id == "quality":
+        return _display.get_max_refresh_rate(), 50000
+    return 60, 25000
 
 
 # ---------------------------------------------------------------------------
@@ -634,7 +680,7 @@ async def get_status() -> StatusResponse:
             ipv4=ts_ipv4,
             web_url=web_url,
         ),
-        default_profile="desktop",
+        default_profile="standard",
         profiles=_default_profiles(),
         timestamp=_iso_utc(datetime.now(timezone.utc)),
     )
@@ -953,6 +999,83 @@ async def trigger_power_action(payload: PowerRequest) -> PowerResponse:
     )
 
 
+@app.post(
+    "/api/v1/service/restart",
+    response_model=ServiceRestartResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    responses={
+        501: {"model": ErrorResponse, "description": "systemctl not available"},
+    },
+    tags=["Service"],
+    summary="Restart the Remote Desktop API and tray services",
+)
+async def restart_service() -> ServiceRestartResponse:
+    if not shutil.which("systemctl"):
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="systemctl is not available on this host.",
+        )
+
+    subprocess.Popen(
+        [
+            "/bin/sh",
+            "-c",
+            "sleep 0.4; systemctl --user restart bazzite-remote-api.service bazzite-remote-tray.service",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return ServiceRestartResponse(ok=True, message="Restarting Remote Desktop service…")
+
+
+@app.get(
+    "/api/v1/display/presets",
+    response_model=DisplayPresetsResponse,
+    tags=["Display"],
+    summary="List available host display aspect-ratio presets",
+)
+async def get_display_presets() -> DisplayPresetsResponse:
+    data = await asyncio.to_thread(_display.get_presets)
+    return DisplayPresetsResponse(**data)
+
+
+@app.post(
+    "/api/v1/display/preset",
+    response_model=DisplayPresetsResponse,
+    responses={
+        400: {"model": ErrorResponse, "description": "Unsupported preset"},
+        500: {"model": ErrorResponse, "description": "Failed to change host display mode"},
+    },
+    tags=["Display"],
+    summary="Apply a host display aspect-ratio preset or toggle auto-restore",
+)
+async def set_display_preset(payload: DisplayPresetRequest) -> DisplayPresetsResponse:
+    try:
+        if payload.preset is None:
+            if payload.auto_restore is not None:
+                data = await asyncio.to_thread(_display.set_auto_restore, payload.auto_restore)
+            else:
+                data = await asyncio.to_thread(_display.get_presets)
+        else:
+            data = await asyncio.to_thread(
+                _display.apply_preset, payload.preset, payload.auto_restore
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)
+        ) from exc
+
+    cur_w = data.get("current_width")
+    cur_h = data.get("current_height")
+    if isinstance(cur_w, int) and isinstance(cur_h, int) and cur_w > 0 and cur_h > 0:
+        _portal.update_stream_size(cur_w, cur_h)
+
+    return DisplayPresetsResponse(**data)
+
+
 # ---------------------------------------------------------------------------
 # WebRTC Signaling & Input WebSocket (/api/v1/stream/ws)
 # ---------------------------------------------------------------------------
@@ -963,7 +1086,7 @@ async def stream_websocket(websocket: WebSocket) -> None:
     global _active_stream
     await websocket.accept()
 
-    profile_id = websocket.query_params.get("profile", "desktop")
+    profile_id = websocket.query_params.get("profile", "standard")
     fps, bitrate_kbps = _profile_params(profile_id)
     loop = asyncio.get_running_loop()
 
@@ -999,6 +1122,7 @@ async def stream_websocket(websocket: WebSocket) -> None:
                 bitrate_kbps=bitrate_kbps,
                 on_signal=_send_signal,
                 on_input=_handle_input,
+                on_resize=_portal.update_stream_size,
             )
             await session.start()
             _active_stream = session
@@ -1018,7 +1142,7 @@ async def stream_websocket(websocket: WebSocket) -> None:
             elif msg_type == "ice" and isinstance(msg.get("candidate"), str):
                 await session.add_ice_candidate(msg["candidate"], int(msg.get("sdpMLineIndex", 0)))
             elif msg_type == "profile":
-                new_fps, new_bitrate = _profile_params(str(msg.get("profile", "desktop")))
+                new_fps, new_bitrate = _profile_params(str(msg.get("profile", "standard")))
                 session.update_profile(new_fps, new_bitrate)
             elif msg_type == "input":
                 _portal.dispatch_input(msg)
@@ -1035,6 +1159,7 @@ async def stream_websocket(websocket: WebSocket) -> None:
                 await session.stop()
                 if _active_stream is session:
                     _active_stream = None
+        await asyncio.to_thread(_display.restore_if_needed)
 
 
 async def _safe_ws_send(websocket: WebSocket, payload: dict[str, Any]) -> None:
