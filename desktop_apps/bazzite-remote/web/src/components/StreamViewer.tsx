@@ -13,6 +13,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clipboard,
+  Eye,
   Gauge,
   Hand,
   Keyboard,
@@ -28,8 +29,16 @@ import {
   RotateCcw,
   SlidersHorizontal,
   Sparkles,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
-import { ApiError, applyDisplayPreset, fetchDisplayPresets, switchSession } from '../api';
+import {
+  ApiError,
+  applyDisplayPreset,
+  fetchDisplayPresets,
+  setHostAudioMute,
+  switchSession,
+} from '../api';
 import type {
   DisplayPresetId,
   DisplayPresetsResponse,
@@ -43,6 +52,9 @@ interface StreamViewerProps {
   profiles: StreamProfile[];
   encoder: string;
   activeSession: SessionMode;
+  readOnly?: boolean;
+  shareToken?: string | null;
+  initialHostMuted?: boolean;
   onProfileChange: (profileId: StreamProfileId) => void;
   onSessionSwitched: (session: SessionMode) => void;
   onDisconnect: () => void;
@@ -169,12 +181,16 @@ export function StreamViewer({
   profiles,
   encoder,
   activeSession,
+  readOnly = false,
+  shareToken = null,
+  initialHostMuted,
   onProfileChange,
   onSessionSwitched,
   onDisconnect,
 }: StreamViewerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
   const keyboardInputRef = useRef<HTMLInputElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
@@ -185,8 +201,16 @@ export function StreamViewer({
   const [connectionState, setConnectionState] = useState<'connecting' | 'streaming' | 'error'>(
     'connecting',
   );
-  const [statusMessage, setStatusMessage] = useState('Connecting to Bazzite host…');
+  const [statusMessage, setStatusMessage] = useState(
+    readOnly ? 'Joining live screen share…' : 'Connecting to Bazzite host…',
+  );
   const [activeEncoder, setActiveEncoder] = useState(encoder);
+  const [localMuted, setLocalMuted] = useState(false);
+  const [autoplayBlocked, setAutoplayBlocked] = useState(false);
+  const [hostMuted, setHostMuted] = useState<boolean>(initialHostMuted ?? !readOnly);
+  const [hostMuteBusy, setHostMuteBusy] = useState(false);
+  const [hasAudio, setHasAudio] = useState(true);
+  const [viewerCount, setViewerCount] = useState(0);
   const [liveStats, setLiveStats] = useState<LiveStats>({
     fps: null,
     mbps: null,
@@ -320,29 +344,39 @@ const isQualityTier = profile.id === 'quality';
     : `${profile.fps} FPS`;
   const tierBitrateLabel = isQualityTier ? 'Max Mbps' : `${profile.bitrate_mbps} Mbps`;
 
-  const sendInput = useCallback((payload: Record<string, unknown>) => {
-    const dc = dcRef.current;
-    if (dc && dc.readyState === 'open') {
-      try {
-        dc.send(JSON.stringify(payload));
-        return;
-      } catch {
-        // Fall through to WebSocket.
+  const sendInput = useCallback(
+    (payload: Record<string, unknown>) => {
+      if (readOnly) return;
+      const dc = dcRef.current;
+      if (dc && dc.readyState === 'open') {
+        try {
+          dc.send(JSON.stringify(payload));
+          return;
+        } catch {
+          // Fall through to WebSocket.
+        }
       }
-    }
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'input', ...payload }));
-    }
-  }, []);
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'input', ...payload }));
+      }
+    },
+    [readOnly],
+  );
 
   // Connect WebSocket signaling + native RTCPeerConnection once per viewer mount.
   useEffect(() => {
     const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${wsProto}//${window.location.host}/api/v1/stream/ws?profile=${encodeURIComponent(
-      profile.id,
-    )}`;
+    const params = new URLSearchParams({
+      profile: profile.id,
+      mode: readOnly ? 'watch' : 'control',
+    });
+    if (readOnly && shareToken) {
+      params.set('token', shareToken);
+    }
+    const wsUrl = `${wsProto}//${window.location.host}/api/v1/stream/ws?${params.toString()}`;
 
+    mediaStreamRef.current = new MediaStream();
     const pc = new RTCPeerConnection({
       iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
     });
@@ -354,10 +388,25 @@ const isQualityTier = profile.id === 'quality';
     pc.ontrack = (event) => {
       const video = videoRef.current;
       if (!video) return;
-      const stream = event.streams[0] ?? new MediaStream([event.track]);
-      video.srcObject = stream;
+      let stream = mediaStreamRef.current;
+      if (!stream) {
+        stream = new MediaStream();
+        mediaStreamRef.current = stream;
+      }
+      if (!stream.getTracks().some((t) => t.id === event.track.id)) {
+        stream.addTrack(event.track);
+      }
+      if (video.srcObject !== stream) {
+        video.srcObject = stream;
+      }
       void video.play().catch(() => {
-        // Ignore autoplay rejection if triggered before gesture.
+        // Browsers often block unmuted autoplay before a user gesture.
+        video.muted = true;
+        setLocalMuted(true);
+        setAutoplayBlocked(true);
+        void video.play().catch(() => {
+          // Ignore second rejection.
+        });
       });
       setConnectionState('streaming');
       setStatusMessage('');
@@ -365,7 +414,9 @@ const isQualityTier = profile.id === 'quality';
     };
 
     pc.ondatachannel = (event) => {
-      dcRef.current = event.channel;
+      if (!readOnly) {
+        dcRef.current = event.channel;
+      }
     };
 
     pc.onicecandidate = (event) => {
@@ -399,12 +450,17 @@ const isQualityTier = profile.id === 'quality';
 
       if (msg.type === 'status' && typeof msg.message === 'string') {
         setStatusMessage(msg.message);
+      } else if (msg.type === 'viewers' && typeof msg.count === 'number') {
+        setViewerCount(msg.count);
       } else if (msg.type === 'error' && typeof msg.message === 'string') {
         setConnectionState('error');
         setStatusMessage(msg.message);
       } else if (msg.type === 'offer' && typeof msg.sdp === 'string') {
         if (typeof msg.encoder === 'string') {
           setActiveEncoder(msg.encoder);
+        }
+        if (typeof msg.has_audio === 'boolean') {
+          setHasAudio(msg.has_audio);
         }
         try {
           await pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
@@ -548,6 +604,24 @@ const isQualityTier = profile.id === 'quality';
     scheduleCollapse();
     return clearHideTimer;
   }, [scheduleCollapse, clearHideTimer]);
+
+  useEffect(() => {
+    const releaseAll = () => {
+      sendInput({ kind: 'release_all' });
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        releaseAll();
+      }
+    };
+    window.addEventListener('blur', releaseAll);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('blur', releaseAll);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      releaseAll();
+    };
+  }, [sendInput]);
 
   useEffect(() => {
     const onFullscreenChange = () => {
@@ -834,12 +908,30 @@ const isQualityTier = profile.id === 'quality';
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLVideoElement>) => {
     if (event.key === 'F11') return;
     event.preventDefault();
+    if (event.key === 'CapsLock' || event.code === 'CapsLock') {
+      if (!event.repeat) {
+        sendInput({ kind: 'key_tap', key: 'CapsLock', code: 'CapsLock' });
+      }
+      return;
+    }
+    if (
+      event.repeat &&
+      (event.key === 'Shift' ||
+        event.key === 'Control' ||
+        event.key === 'Alt' ||
+        event.key === 'Meta')
+    ) {
+      return;
+    }
     sendInput({ kind: 'key', key: event.key, code: event.code, pressed: true });
   };
 
   const handleKeyUp = (event: ReactKeyboardEvent<HTMLVideoElement>) => {
     if (event.key === 'F11') return;
     event.preventDefault();
+    if (event.key === 'CapsLock' || event.code === 'CapsLock') {
+      return;
+    }
     sendInput({ kind: 'key', key: event.key, code: event.code, pressed: false });
   };
 
@@ -875,19 +967,16 @@ const isQualityTier = profile.id === 'quality';
   const handleMobileKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
     if (SPECIAL_MOBILE_KEYS.has(event.key)) {
       event.preventDefault();
-      sendInput({ kind: 'key', key: event.key, code: event.code, pressed: true });
-      sendInput({ kind: 'key', key: event.key, code: event.code, pressed: false });
+      sendInput({ kind: 'key_tap', key: event.key, code: event.code });
     }
   };
 
   const handleMobileBeforeInput = (event: FormEvent<HTMLInputElement>) => {
     const native = event.nativeEvent as InputEvent;
     if (native.inputType === 'deleteContentBackward' && event.currentTarget.value === '') {
-      sendInput({ kind: 'key', key: 'Backspace', code: 'Backspace', pressed: true });
-      sendInput({ kind: 'key', key: 'Backspace', code: 'Backspace', pressed: false });
+      sendInput({ kind: 'key_tap', key: 'Backspace', code: 'Backspace' });
     } else if (native.inputType === 'insertLineBreak') {
-      sendInput({ kind: 'key', key: 'Enter', code: 'Enter', pressed: true });
-      sendInput({ kind: 'key', key: 'Enter', code: 'Enter', pressed: false });
+      sendInput({ kind: 'key_tap', key: 'Enter', code: 'Enter' });
     }
   };
 
@@ -896,17 +985,53 @@ const isQualityTier = profile.id === 'quality';
     if (!text) return;
     for (const ch of text) {
       if (ch === '\n' || ch === '\r') {
-        sendInput({ kind: 'key', key: 'Enter', code: 'Enter', pressed: true });
-        sendInput({ kind: 'key', key: 'Enter', code: 'Enter', pressed: false });
+        sendInput({ kind: 'key_tap', key: 'Enter', code: 'Enter' });
       } else {
-        sendInput({ kind: 'key', key: ch, code: '', pressed: true });
-        sendInput({ kind: 'key', key: ch, code: '', pressed: false });
+        sendInput({ kind: 'key_tap', key: ch, code: '' });
       }
     }
     event.currentTarget.value = '';
   };
 
+  const handleToggleLocalMute = () => {
+    const video = videoRef.current;
+    setLocalMuted((prev) => {
+      const next = !prev;
+      if (video) {
+        video.muted = next;
+        if (!next) {
+          void video.play().catch(() => {
+            // Ignore.
+          });
+        }
+      }
+      if (!next) {
+        setAutoplayBlocked(false);
+      }
+      return next;
+    });
+    if (toolbarExpanded) {
+      revealToolbar();
+    }
+  };
+
+  const handleToggleHostMute = async () => {
+    if (readOnly || hostMuteBusy) return;
+    setHostMuteBusy(true);
+    clearHideTimer();
+    try {
+      const res = await setHostAudioMute({ muted: !hostMuted });
+      setHostMuted(res.host_muted);
+      showToast(res.host_muted ? 'Host speakers muted (audio routed to you)' : 'Host speakers unmuted');
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.message : 'Unable to toggle host audio.', 'error');
+    } finally {
+      setHostMuteBusy(false);
+    }
+  };
+
   const handleToggleProfile = () => {
+    if (readOnly) return;
     const idx = TIER_CYCLE_ORDER.indexOf(profile.id);
     const targetId = TIER_CYCLE_ORDER[(idx + 1) % TIER_CYCLE_ORDER.length];
     const nextProfile = profiles.find((item) => item.id === targetId);
@@ -1057,92 +1182,129 @@ const isQualityTier = profile.id === 'quality';
             aria-label="Stream controls"
             className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-1 rounded-2xl border border-zinc-700/70 bg-zinc-900/95 px-2 py-1.5 shadow-2xl backdrop-blur-md sm:rounded-full"
           >
-            <button
-              type="button"
-              onClick={handleToggleProfile}
-              title="Cycle quality tier: Performance (30 FPS) → Standard (60 FPS) → Quality (60+ FPS / Max)"
-              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition ${
-                profile.id === 'quality'
-                  ? 'bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/40 hover:bg-sky-500/30'
-                  : profile.id === 'standard'
-                    ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40 hover:bg-emerald-500/30'
-                    : 'bg-zinc-800 text-zinc-100 ring-1 ring-zinc-700 hover:bg-zinc-700'
-              }`}
-            >
-              {profile.id === 'quality' ? (
-                <Sparkles className="h-3.5 w-3.5" />
-              ) : profile.id === 'standard' ? (
-                <Monitor className="h-3.5 w-3.5" />
-              ) : (
-                <Gauge className="h-3.5 w-3.5" />
-              )}
-              <span>{tierFpsLabel}</span>
-            </button>
+            {readOnly ? (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-300 ring-1 ring-amber-500/35">
+                <Eye className="h-3.5 w-3.5" />
+                <span>View Only</span>
+                {viewerCount > 0 && (
+                  <span className="ml-0.5 font-mono text-[11px] text-amber-200/90">
+                    · {viewerCount}
+                  </span>
+                )}
+              </span>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={handleToggleProfile}
+                  title="Cycle quality tier: Performance (30 FPS) → Standard (60 FPS) → Quality (60+ FPS / Max)"
+                  className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition ${
+                    profile.id === 'quality'
+                      ? 'bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/40 hover:bg-sky-500/30'
+                      : profile.id === 'standard'
+                        ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40 hover:bg-emerald-500/30'
+                        : 'bg-zinc-800 text-zinc-100 ring-1 ring-zinc-700 hover:bg-zinc-700'
+                  }`}
+                >
+                  {profile.id === 'quality' ? (
+                    <Sparkles className="h-3.5 w-3.5" />
+                  ) : profile.id === 'standard' ? (
+                    <Monitor className="h-3.5 w-3.5" />
+                  ) : (
+                    <Gauge className="h-3.5 w-3.5" />
+                  )}
+                  <span>{tierFpsLabel}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleToggleKeyboard}
+                  aria-pressed={keyboardOpen}
+                  aria-label={keyboardOpen ? 'Hide keyboard' : 'Show keyboard'}
+                  title={keyboardOpen ? 'Hide keyboard' : 'Show remote keyboard'}
+                  className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium transition ${
+                    keyboardOpen
+                      ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
+                      : 'bg-zinc-800/80 text-zinc-200 ring-1 ring-zinc-700/80 hover:bg-zinc-700'
+                  }`}
+                >
+                  <Keyboard className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Keyboard</span>
+                </button>
+              </>
+            )}
 
             <button
               type="button"
-              onClick={handleToggleKeyboard}
-              aria-pressed={keyboardOpen}
-              aria-label={keyboardOpen ? 'Hide keyboard' : 'Show keyboard'}
-              title={keyboardOpen ? 'Hide keyboard' : 'Show remote keyboard'}
-              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium transition ${
-                keyboardOpen
-                  ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
-                  : 'bg-zinc-800/80 text-zinc-200 ring-1 ring-zinc-700/80 hover:bg-zinc-700'
+              onClick={handleToggleLocalMute}
+              aria-pressed={!localMuted}
+              aria-label={localMuted ? 'Unmute audio' : 'Mute audio'}
+              title={localMuted ? 'Unmute stream audio' : 'Mute stream audio'}
+              className={`inline-flex items-center justify-center rounded-full p-1.5 text-xs font-medium transition ${
+                localMuted
+                  ? 'bg-zinc-800/80 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-100'
+                  : 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/35 hover:bg-emerald-500/25'
               }`}
             >
-              <Keyboard className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Keyboard</span>
+              {localMuted ? (
+                <VolumeX className="h-3.5 w-3.5" />
+              ) : (
+                <Volume2 className="h-3.5 w-3.5" />
+              )}
             </button>
 
             <span className="mx-0.5 h-4 w-px bg-zinc-700/70" aria-hidden="true" />
 
-            <button
-              type="button"
-              onClick={handleToggleTouchMode}
-              title={
-                touchMode === 'trackpad'
-                  ? 'Switch to Direct Touch mode'
-                  : 'Switch to Trackpad mode'
-              }
-              className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800/80 hover:text-zinc-100"
-            >
-              {touchMode === 'trackpad' ? (
-                <>
-                  <MousePointer2 className="h-3.5 w-3.5 text-emerald-400" />
-                  <span className="hidden sm:inline">Trackpad</span>
-                </>
-              ) : (
-                <>
-                  <Hand className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">Direct</span>
-                </>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setShowPointerSettings((prev) => {
-                  const next = !prev;
-                  if (next) {
-                    clearHideTimer();
-                    setToolbarExpanded(true);
+            {!readOnly && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleToggleTouchMode}
+                  title={
+                    touchMode === 'trackpad'
+                      ? 'Switch to Direct Touch mode'
+                      : 'Switch to Trackpad mode'
                   }
-                  return next;
-                });
-              }}
-              aria-pressed={showPointerSettings}
-              aria-label="Cursor speed and acceleration"
-              title="Cursor speed & acceleration"
-              className={`inline-flex items-center justify-center rounded-full p-1.5 text-xs font-medium transition ${
-                showPointerSettings
-                  ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
-                  : 'text-zinc-300 hover:bg-zinc-800/80 hover:text-zinc-100'
-              }`}
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5" />
-            </button>
+                  className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800/80 hover:text-zinc-100"
+                >
+                  {touchMode === 'trackpad' ? (
+                    <>
+                      <MousePointer2 className="h-3.5 w-3.5 text-emerald-400" />
+                      <span className="hidden sm:inline">Trackpad</span>
+                    </>
+                  ) : (
+                    <>
+                      <Hand className="h-3.5 w-3.5" />
+                      <span className="hidden sm:inline">Direct</span>
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowPointerSettings((prev) => {
+                      const next = !prev;
+                      if (next) {
+                        clearHideTimer();
+                        setToolbarExpanded(true);
+                      }
+                      return next;
+                    });
+                  }}
+                  aria-pressed={showPointerSettings}
+                  aria-label="Cursor speed and acceleration"
+                  title="Display, audio, zoom & cursor settings"
+                  className={`inline-flex items-center justify-center rounded-full p-1.5 text-xs font-medium transition ${
+                    showPointerSettings
+                      ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
+                      : 'text-zinc-300 hover:bg-zinc-800/80 hover:text-zinc-100'
+                  }`}
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                </button>
+              </>
+            )}
 
             <button
               type="button"
@@ -1162,36 +1324,40 @@ const isQualityTier = profile.id === 'quality';
               <span className="hidden sm:inline">Stats</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => void handleClipboardSync()}
-              title="Send local clipboard to host"
-              className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800/80 hover:text-zinc-100"
-            >
-              <Clipboard className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Clipboard</span>
-            </button>
+            {!readOnly && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleClipboardSync()}
+                  title="Send local clipboard to host"
+                  className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800/80 hover:text-zinc-100"
+                >
+                  <Clipboard className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Clipboard</span>
+                </button>
 
-            <button
-              type="button"
-              onClick={() => void handleSwitchSession()}
-              disabled={switchingSession}
-              title={
-                activeSession === 'gamemode'
-                  ? 'Switch host to KDE Desktop'
-                  : 'Switch host to Game Mode'
-              }
-              className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800/80 hover:text-zinc-100 disabled:opacity-50"
-            >
-              {switchingSession ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <RefreshCw className="h-3.5 w-3.5" />
-              )}
-              <span className="hidden md:inline">
-                {activeSession === 'gamemode' ? 'KDE Desktop' : 'Game Mode'}
-              </span>
-            </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSwitchSession()}
+                  disabled={switchingSession}
+                  title={
+                    activeSession === 'gamemode'
+                      ? 'Switch host to KDE Desktop'
+                      : 'Switch host to Game Mode'
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800/80 hover:text-zinc-100 disabled:opacity-50"
+                >
+                  {switchingSession ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  )}
+                  <span className="hidden md:inline">
+                    {activeSession === 'gamemode' ? 'KDE Desktop' : 'Game Mode'}
+                  </span>
+                </button>
+              </>
+            )}
 
             <button
               type="button"
@@ -1212,11 +1378,11 @@ const isQualityTier = profile.id === 'quality';
             <button
               type="button"
               onClick={() => void handleDisconnect()}
-              title="Disconnect stream"
+              title={readOnly ? 'Leave screen share' : 'Disconnect stream'}
               className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium text-red-300 transition hover:bg-red-500/20 hover:text-red-200"
             >
               <PowerOff className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Disconnect</span>
+              <span className="hidden sm:inline">{readOnly ? 'Leave' : 'Disconnect'}</span>
             </button>
 
             <button
@@ -1256,19 +1422,36 @@ const isQualityTier = profile.id === 'quality';
               <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
             </button>
 
+            {!readOnly && (
+              <button
+                type="button"
+                onClick={handleToggleKeyboard}
+                aria-pressed={keyboardOpen}
+                aria-label={keyboardOpen ? 'Hide keyboard' : 'Show keyboard'}
+                title={keyboardOpen ? 'Hide keyboard' : 'Show remote keyboard'}
+                className={`inline-flex items-center justify-center rounded-full border p-1.5 shadow-lg backdrop-blur-md transition ${
+                  keyboardOpen
+                    ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-300'
+                    : 'border-zinc-700/70 bg-zinc-900/90 text-zinc-200 hover:bg-zinc-800 hover:text-zinc-50'
+                }`}
+              >
+                <Keyboard className="h-4 w-4" />
+              </button>
+            )}
+
             <button
               type="button"
-              onClick={handleToggleKeyboard}
-              aria-pressed={keyboardOpen}
-              aria-label={keyboardOpen ? 'Hide keyboard' : 'Show keyboard'}
-              title={keyboardOpen ? 'Hide keyboard' : 'Show remote keyboard'}
+              onClick={handleToggleLocalMute}
+              aria-pressed={!localMuted}
+              aria-label={localMuted ? 'Unmute audio' : 'Mute audio'}
+              title={localMuted ? 'Unmute stream audio' : 'Mute stream audio'}
               className={`inline-flex items-center justify-center rounded-full border p-1.5 shadow-lg backdrop-blur-md transition ${
-                keyboardOpen
-                  ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-300'
-                  : 'border-zinc-700/70 bg-zinc-900/90 text-zinc-200 hover:bg-zinc-800 hover:text-zinc-50'
+                localMuted
+                  ? 'border-zinc-700/70 bg-zinc-900/90 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100'
+                  : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
               }`}
             >
-              <Keyboard className="h-4 w-4" />
+              {localMuted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
             </button>
 
             {viewTransform.zoom > 1.02 && (
@@ -1286,7 +1469,18 @@ const isQualityTier = profile.id === 'quality';
           </div>
         )}
 
-        {toolbarExpanded && showPointerSettings && (
+        {autoplayBlocked && connectionState === 'streaming' && (
+          <button
+            type="button"
+            onClick={handleToggleLocalMute}
+            className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 shadow-xl transition hover:bg-emerald-400"
+          >
+            <Volume2 className="h-3.5 w-3.5" />
+            <span>Tap for Sound</span>
+          </button>
+        )}
+
+        {!readOnly && toolbarExpanded && showPointerSettings && (
           <div
             role="group"
             aria-label="Display, zoom, and trackpad settings"
@@ -1466,6 +1660,31 @@ const isQualityTier = profile.id === 'quality';
                 </p>
               )}
             </div>
+
+            {/* Section 4: Audio */}
+            <div className="mt-3 border-t border-zinc-800 pt-3">
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-xs font-semibold text-zinc-100">Mute host speakers</span>
+                <button
+                  type="button"
+                  disabled={hostMuteBusy}
+                  aria-pressed={hostMuted}
+                  onClick={() => void handleToggleHostMute()}
+                  className={`rounded-full px-3 py-1 text-xs font-medium transition disabled:opacity-60 ${
+                    hostMuted
+                      ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40 hover:bg-emerald-500/30'
+                      : 'bg-zinc-800 text-zinc-400 ring-1 ring-zinc-700 hover:bg-zinc-700 hover:text-zinc-200'
+                  }`}
+                >
+                  {hostMuted ? 'On' : 'Off'}
+                </button>
+              </div>
+              <p className="mt-1 text-[10px] text-zinc-500">
+                {hasAudio
+                  ? 'Audio passes through to this device while host speakers stay quiet.'
+                  : 'Audio capture unavailable on this host.'}
+              </p>
+            </div>
           </div>
         )}
 
@@ -1537,7 +1756,7 @@ const isQualityTier = profile.id === 'quality';
           ref={videoRef}
           autoPlay
           playsInline
-          muted
+          muted={localMuted}
           tabIndex={0}
           onPointerMove={handlePointerMove}
           onPointerDown={handlePointerDown}

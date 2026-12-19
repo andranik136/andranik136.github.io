@@ -1,6 +1,6 @@
 # Remote Desktop (Bazzite / KDE Wayland)
 
-Stream and control your **Bazzite Linux (KDE Wayland)** desktop from your phone, tablet, or laptop over **Tailscale HTTPS** — no `rpm-ostree` layering, no Sunshine, no Podman, and no Node.js required.
+Stream and control your **Bazzite Linux (KDE Wayland)** desktop from your phone, tablet, or laptop over **Tailscale HTTPS** — no `rpm-ostree` layering, no Sunshine, no Podman, and no Node.js required. Includes **hardware GPU H.264 streaming (NVENC / VAAPI)**, **128 kbps Opus audio passthrough** with automatic host speaker mute, **multi-viewer view-only screen sharing** over Tailscale, and a **native GTK 4 / WebKit desktop app window**.
 
 ---
 
@@ -16,13 +16,13 @@ No terminal commands needed. Everything is bundled in a single file (`RemoteDesk
 3. **Click _Install & Launch_** in the Remote Desktop setup window.
    - Installs everything in your home folder (`~/.local/share/bazzite-remote/`).
    - Adds a **Remote Desktop** icon to your KDE menu, Desktop, and system tray.
-   - Opens the setup wizard automatically in your browser.
+   - Opens **Remote Desktop** in its own native desktop app window (GTK 4 / WebKit), with a quick option to open in a browser too.
 
 ---
 
-## First-Time Setup in Your Browser (2 Clicks)
+## First-Time Setup (2 Clicks)
 
-After installing, your browser opens to `http://127.0.0.1:8787`:
+After installing, Remote Desktop opens its native window (connected to `http://127.0.0.1:8787`):
 
 1. **Tailscale (for remote access outside your house):**
    - If Tailscale isn't installed on Bazzite yet, run `ujust setup-tailscale` once in a terminal.
@@ -34,6 +34,9 @@ After installing, your browser opens to `http://127.0.0.1:8787`:
    - Install and sign in to **Tailscale** on the other device using the same account.
    - On your PC's **Host** tab, scan the **QR code** with your phone camera.
    - Tap **Connect** (pick **Performance** `30 FPS / 10 Mbps`, **Standard** `60 FPS / 25 Mbps`, or **Quality** `60+ FPS / Max Mbps`).
+   - Host audio automatically streams as **128 kbps Opus** while muting host speakers (toggleable in the Viewer settings or Host tab).
+4. **View-Only Screen Sharing (Multi-Viewer):**
+   - On the **Host** tab, start **Screen Share (View Only)** to share a Tailscale watch link/QR code with multiple viewers who see video and audio with zero mouse/keyboard control.
 
 > **iPhone App Tip:** Open your Tailscale URL in **Safari** → tap **Share** → **Add to Home Screen**. Remote Desktop launches fullscreen with safe-area padding around the status bar, Dynamic Island, and home bar.
 

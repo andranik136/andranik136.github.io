@@ -1,16 +1,20 @@
 import type {
   ApiErrorPayload,
+  AudioInfo,
   DisplayPresetRequest,
   DisplayPresetsResponse,
+  HostAudioMuteRequest,
   PortalAuthorizeResponse,
   PowerAction,
   PowerResponse,
+  ScreenShareInfo,
   ServiceRestartResponse,
   SessionSwitchResponse,
   SessionTarget,
   SetupStateResponse,
   SetupTailscaleOperatorResponse,
   SetupTailscaleResponse,
+  StartScreenShareRequest,
   StatusResponse,
 } from './types';
 
@@ -122,6 +126,28 @@ export function applyDisplayPreset(
   payload: DisplayPresetRequest,
 ): Promise<DisplayPresetsResponse> {
   return requestJson<DisplayPresetsResponse>('/api/v1/display/preset', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function startScreenShare(
+  payload: StartScreenShareRequest = {},
+): Promise<ScreenShareInfo> {
+  return requestJson<ScreenShareInfo>('/api/v1/share/start', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function stopScreenShare(): Promise<ScreenShareInfo> {
+  return requestJson<ScreenShareInfo>('/api/v1/share/stop', {
+    method: 'POST',
+  });
+}
+
+export function setHostAudioMute(payload: HostAudioMuteRequest): Promise<AudioInfo> {
+  return requestJson<AudioInfo>('/api/v1/audio/host-mute', {
     method: 'POST',
     body: JSON.stringify(payload),
   });

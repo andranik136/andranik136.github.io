@@ -35,11 +35,34 @@ export interface StreamProfile {
   description: string;
 }
 
+export interface AudioInfo {
+  available: boolean;
+  host_muted: boolean;
+}
+
+export interface ScreenShareInfo {
+  active: boolean;
+  token: string | null;
+  watch_url: string | null;
+  viewer_count: number;
+  mute_host_audio: boolean;
+}
+
+export interface StartScreenShareRequest {
+  mute_host_audio?: boolean;
+}
+
+export interface HostAudioMuteRequest {
+  muted: boolean;
+}
+
 export interface StatusResponse {
   hostname: string;
   online: boolean;
   gpu: GpuInfo;
   portal: PortalInfo;
+  audio: AudioInfo;
+  screen_share: ScreenShareInfo;
   active_session: SessionMode;
   tailscale: TailscaleInfo;
   default_profile: StreamProfileId;

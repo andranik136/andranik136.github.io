@@ -33,7 +33,168 @@ _BUTTON_MAP: dict[int, int] = {
     2: 273,  # BTN_RIGHT
 }
 
-# W3C KeyboardEvent.key -> X11 keysym mapping for common non-character keys.
+# W3C KeyboardEvent.code -> Linux evdev keycode mapping (input-event-codes.h).
+# Using keycodes instead of keysyms keeps Shift/modifier state strictly in sync
+# with KWin/libxkbcommon and prevents stuck Shift or Caps Lock states.
+_CODE_TO_EVDEV: dict[str, int] = {
+    "Escape": 1,
+    "Digit1": 2,
+    "Digit2": 3,
+    "Digit3": 4,
+    "Digit4": 5,
+    "Digit5": 6,
+    "Digit6": 7,
+    "Digit7": 8,
+    "Digit8": 9,
+    "Digit9": 10,
+    "Digit0": 11,
+    "Minus": 12,
+    "Equal": 13,
+    "Backspace": 14,
+    "Tab": 15,
+    "KeyQ": 16,
+    "KeyW": 17,
+    "KeyE": 18,
+    "KeyR": 19,
+    "KeyT": 20,
+    "KeyY": 21,
+    "KeyU": 22,
+    "KeyI": 23,
+    "KeyO": 24,
+    "KeyP": 25,
+    "BracketLeft": 26,
+    "BracketRight": 27,
+    "Enter": 28,
+    "ControlLeft": 29,
+    "KeyA": 30,
+    "KeyS": 31,
+    "KeyD": 32,
+    "KeyF": 33,
+    "KeyG": 34,
+    "KeyH": 35,
+    "KeyJ": 36,
+    "KeyK": 37,
+    "KeyL": 38,
+    "Semicolon": 39,
+    "Quote": 40,
+    "Backquote": 41,
+    "ShiftLeft": 42,
+    "Backslash": 43,
+    "KeyZ": 44,
+    "KeyX": 45,
+    "KeyC": 46,
+    "KeyV": 47,
+    "KeyB": 48,
+    "KeyN": 49,
+    "KeyM": 50,
+    "Comma": 51,
+    "Period": 52,
+    "Slash": 53,
+    "ShiftRight": 54,
+    "NumpadMultiply": 55,
+    "AltLeft": 56,
+    "Space": 57,
+    "CapsLock": 58,
+    "F1": 59,
+    "F2": 60,
+    "F3": 61,
+    "F4": 62,
+    "F5": 63,
+    "F6": 64,
+    "F7": 65,
+    "F8": 66,
+    "F9": 67,
+    "F10": 68,
+    "NumLock": 69,
+    "ScrollLock": 70,
+    "Numpad7": 71,
+    "Numpad8": 72,
+    "Numpad9": 73,
+    "NumpadSubtract": 74,
+    "Numpad4": 75,
+    "Numpad5": 76,
+    "Numpad6": 77,
+    "NumpadAdd": 78,
+    "Numpad1": 79,
+    "Numpad2": 80,
+    "Numpad3": 81,
+    "Numpad0": 82,
+    "NumpadDecimal": 83,
+    "IntlBackslash": 86,
+    "F11": 87,
+    "F12": 88,
+    "NumpadEnter": 96,
+    "ControlRight": 97,
+    "NumpadDivide": 98,
+    "PrintScreen": 99,
+    "AltRight": 100,
+    "Home": 102,
+    "ArrowUp": 103,
+    "PageUp": 104,
+    "ArrowLeft": 105,
+    "ArrowRight": 106,
+    "End": 107,
+    "ArrowDown": 108,
+    "PageDown": 109,
+    "Insert": 110,
+    "Delete": 111,
+    "Pause": 119,
+    "MetaLeft": 125,
+    "MetaRight": 126,
+    "OSLeft": 125,
+    "OSRight": 126,
+    "ContextMenu": 127,
+}
+
+# Explicit modifier keycodes always released during release_all_inputs().
+_MODIFIER_KEYCODES: tuple[int, ...] = (
+    42,   # KEY_LEFTSHIFT
+    54,   # KEY_RIGHTSHIFT
+    29,   # KEY_LEFTCTRL
+    97,   # KEY_RIGHTCTRL
+    56,   # KEY_LEFTALT
+    100,  # KEY_RIGHTALT
+    125,  # KEY_LEFTMETA
+    126,  # KEY_RIGHTMETA
+)
+
+# US QWERTY printable ASCII -> (evdev keycode, needs_shift) for mobile virtual keyboard taps.
+_ASCII_TO_EVDEV: dict[str, tuple[int, bool]] = {
+    " ": (57, False),
+    "\t": (15, False),
+    "\n": (28, False),
+    "\r": (28, False),
+    "1": (2, False), "!": (2, True),
+    "2": (3, False), "@": (3, True),
+    "3": (4, False), "#": (4, True),
+    "4": (5, False), "$": (5, True),
+    "5": (6, False), "%": (6, True),
+    "6": (7, False), "^": (7, True),
+    "7": (8, False), "&": (8, True),
+    "8": (9, False), "*": (9, True),
+    "9": (10, False), "(": (10, True),
+    "0": (11, False), ")": (11, True),
+    "-": (12, False), "_": (12, True),
+    "=": (13, False), "+": (13, True),
+    "[": (26, False), "{": (26, True),
+    "]": (27, False), "}": (27, True),
+    "\\": (43, False), "|": (43, True),
+    ";": (39, False), ":": (39, True),
+    "'": (40, False), '"': (40, True),
+    "`": (41, False), "~": (41, True),
+    ",": (51, False), "<": (51, True),
+    ".": (52, False), ">": (52, True),
+    "/": (53, False), "?": (53, True),
+}
+for _ch, _ev in (
+    ("q", 16), ("w", 17), ("e", 18), ("r", 19), ("t", 20), ("y", 21), ("u", 22), ("i", 23), ("o", 24), ("p", 25),
+    ("a", 30), ("s", 31), ("d", 32), ("f", 33), ("g", 34), ("h", 35), ("j", 36), ("k", 37), ("l", 38),
+    ("z", 44), ("x", 45), ("c", 46), ("v", 47), ("b", 48), ("n", 49), ("m", 50),
+):
+    _ASCII_TO_EVDEV[_ch] = (_ev, False)
+    _ASCII_TO_EVDEV[_ch.upper()] = (_ev, True)
+
+# W3C KeyboardEvent.key -> X11 keysym mapping (fallback when no evdev keycode applies).
 _KEYSYM_MAP: dict[str, int] = {
     "Backspace": 0xFF08,
     "Tab": 0xFF09,
@@ -123,6 +284,9 @@ class PortalSession:
         self._height: int = 1080
         self._state: PortalState = "idle"
         self._last_error: str | None = None
+        self._pressed_keycodes: set[int] = set()
+        self._pressed_keysyms: set[int] = set()
+        self._pressed_buttons: set[int] = set()
 
     def _load_restore_token(self) -> str | None:
         if not self._token_path.is_file():
@@ -467,9 +631,13 @@ class PortalSession:
         with self._lock:
             bus = self._bus
             session = self._session_handle
+            evdev_btn = _BUTTON_MAP.get(int(button), 272)
+            if pressed:
+                self._pressed_buttons.add(evdev_btn)
+            else:
+                self._pressed_buttons.discard(evdev_btn)
         if not bus or not session:
             return
-        evdev_btn = _BUTTON_MAP.get(int(button), 272)
         state = 1 if pressed else 0
         try:
             bus.call(
@@ -511,23 +679,15 @@ class PortalSession:
         except Exception as exc:
             logger.debug("pointer_axis failed: %s", exc)
 
-    def keyboard_key(self, key: str, code: str, pressed: bool) -> None:
-        with self._lock:
-            bus = self._bus
-            session = self._session_handle
-        if not bus or not session:
-            return
-        keysym = _key_to_keysym(key, code)
-        if keysym is None:
-            return
+    def _emit_keycode(self, bus: Gio.DBusConnection, session: str, keycode: int, pressed: bool) -> None:
         state = 1 if pressed else 0
         try:
             bus.call(
                 PORTAL_BUS_NAME,
                 PORTAL_OBJ_PATH,
                 REMOTE_DESKTOP_IFACE,
-                "NotifyKeyboardKeysym",
-                GLib.Variant("(oa{sv}iu)", (session, {}, keysym, state)),
+                "NotifyKeyboardKeycode",
+                GLib.Variant("(oa{sv}iu)", (session, {}, int(keycode), state)),
                 None,
                 Gio.DBusCallFlags.NONE,
                 -1,
@@ -536,7 +696,125 @@ class PortalSession:
                 None,
             )
         except Exception as exc:
-            logger.debug("keyboard_key failed: %s", exc)
+            logger.debug("keyboard_keycode failed: %s", exc)
+
+    def _emit_keysym(self, bus: Gio.DBusConnection, session: str, keysym: int, pressed: bool) -> None:
+        state = 1 if pressed else 0
+        try:
+            bus.call(
+                PORTAL_BUS_NAME,
+                PORTAL_OBJ_PATH,
+                REMOTE_DESKTOP_IFACE,
+                "NotifyKeyboardKeysym",
+                GLib.Variant("(oa{sv}iu)", (session, {}, int(keysym), state)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                -1,
+                None,
+                None,
+                None,
+            )
+        except Exception as exc:
+            logger.debug("keyboard_keysym failed: %s", exc)
+
+    def keyboard_keycode(self, keycode: int, pressed: bool) -> None:
+        with self._lock:
+            bus = self._bus
+            session = self._session_handle
+            if pressed:
+                self._pressed_keycodes.add(int(keycode))
+            else:
+                self._pressed_keycodes.discard(int(keycode))
+        if not bus or not session:
+            return
+        self._emit_keycode(bus, session, int(keycode), pressed)
+
+    def keyboard_key(self, key: str, code: str, pressed: bool) -> None:
+        evdev_code = _CODE_TO_EVDEV.get(code) if code else None
+        if evdev_code is not None:
+            self.keyboard_keycode(evdev_code, pressed)
+            return
+
+        keysym = _key_to_keysym(key, code)
+        if keysym is None:
+            return
+        with self._lock:
+            bus = self._bus
+            session = self._session_handle
+            if pressed:
+                self._pressed_keysyms.add(int(keysym))
+            else:
+                self._pressed_keysyms.discard(int(keysym))
+        if not bus or not session:
+            return
+        self._emit_keysym(bus, session, int(keysym), pressed)
+
+    def keyboard_tap(self, key: str, code: str = "") -> None:
+        """Send an atomic press+release tap (used for CapsLock and mobile virtual keyboards)."""
+        with self._lock:
+            bus = self._bus
+            session = self._session_handle
+            shift_held = 42 in self._pressed_keycodes or 54 in self._pressed_keycodes
+        if not bus or not session:
+            return
+
+        if len(key) == 1 and key in _ASCII_TO_EVDEV:
+            evdev_code, needs_shift = _ASCII_TO_EVDEV[key]
+            if needs_shift and not shift_held:
+                self._emit_keycode(bus, session, 42, True)
+            self._emit_keycode(bus, session, evdev_code, True)
+            self._emit_keycode(bus, session, evdev_code, False)
+            if needs_shift and not shift_held:
+                self._emit_keycode(bus, session, 42, False)
+            return
+
+        evdev_code = _CODE_TO_EVDEV.get(code) if code else None
+        if evdev_code is None and key in _CODE_TO_EVDEV:
+            evdev_code = _CODE_TO_EVDEV[key]
+        if evdev_code is not None:
+            self._emit_keycode(bus, session, evdev_code, True)
+            self._emit_keycode(bus, session, evdev_code, False)
+            return
+
+        keysym = _key_to_keysym(key, code)
+        if keysym is not None:
+            self._emit_keysym(bus, session, keysym, True)
+            self._emit_keysym(bus, session, keysym, False)
+
+    def release_all_inputs(self) -> None:
+        """Release all tracked keys, modifier keycodes, and mouse buttons to avoid stuck state."""
+        with self._lock:
+            bus = self._bus
+            session = self._session_handle
+            keycodes = set(self._pressed_keycodes) | set(_MODIFIER_KEYCODES)
+            keysyms = set(self._pressed_keysyms)
+            buttons = set(self._pressed_buttons)
+            self._pressed_keycodes.clear()
+            self._pressed_keysyms.clear()
+            self._pressed_buttons.clear()
+        if not bus or not session:
+            return
+        for kc in sorted(keycodes):
+            self._emit_keycode(bus, session, kc, False)
+        for ks in sorted(keysyms):
+            self._emit_keysym(bus, session, ks, False)
+        for btn in sorted(buttons):
+            try:
+                bus.call(
+                    PORTAL_BUS_NAME,
+                    PORTAL_OBJ_PATH,
+                    REMOTE_DESKTOP_IFACE,
+                    "NotifyPointerButton",
+                    GLib.Variant("(oa{sv}iu)", (session, {}, int(btn), 0)),
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    -1,
+                    None,
+                    None,
+                    None,
+                )
+            except Exception as exc:
+                logger.debug("release button failed: %s", exc)
 
     def dispatch_input(self, message: dict[str, Any]) -> None:
         """Dispatch a browser input JSON payload to the KDE RemoteDesktop portal."""
@@ -555,8 +833,16 @@ class PortalSession:
                 str(message.get("code", "")),
                 bool(message.get("pressed", False)),
             )
+        elif kind == "key_tap":
+            self.keyboard_tap(
+                str(message.get("key", "")),
+                str(message.get("code", "")),
+            )
+        elif kind == "release_all":
+            self.release_all_inputs()
 
     def close(self) -> None:
+        self.release_all_inputs()
         with self._lock:
             bus = self._bus
             session = self._session_handle

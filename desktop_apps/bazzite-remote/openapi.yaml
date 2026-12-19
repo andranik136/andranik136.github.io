@@ -270,6 +270,60 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/share/start:
+    post:
+      tags: [Share]
+      summary: Start a multi-viewer read-only screen share session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StartScreenShareRequest"
+      responses:
+        "200":
+          description: Active screen share details and watch URL
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScreenShareInfo"
+        "500":
+          description: Failed to authorize screen sharing
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/share/stop:
+    post:
+      tags: [Share]
+      summary: Stop screen sharing and disconnect all view-only viewers
+      responses:
+        "200":
+          description: Stopped screen share state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScreenShareInfo"
+
+  /api/v1/audio/host-mute:
+    post:
+      tags: [Audio]
+      summary: Mute or unmute host speakers while streaming audio to remote clients
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HostAudioMuteRequest"
+      responses:
+        "200":
+          description: Updated host audio routing state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AudioInfo"
+
 components:
   schemas:
     GpuInfo:
@@ -347,6 +401,8 @@ components:
         - online
         - gpu
         - portal
+        - audio
+        - screen_share
         - active_session
         - tailscale
         - default_profile
@@ -361,6 +417,10 @@ components:
           $ref: "#/components/schemas/GpuInfo"
         portal:
           $ref: "#/components/schemas/PortalInfo"
+        audio:
+          $ref: "#/components/schemas/AudioInfo"
+        screen_share:
+          $ref: "#/components/schemas/ScreenShareInfo"
         active_session:
           type: string
           enum: [desktop, gamemode, unknown]
@@ -522,6 +582,50 @@ components:
           type: boolean
         message:
           type: string
+
+    AudioInfo:
+      type: object
+      required:
+        - available
+        - host_muted
+      properties:
+        available:
+          type: boolean
+        host_muted:
+          type: boolean
+
+    ScreenShareInfo:
+      type: object
+      required:
+        - active
+        - viewer_count
+        - mute_host_audio
+      properties:
+        active:
+          type: boolean
+        token:
+          type: [string, "null"]
+        watch_url:
+          type: [string, "null"]
+        viewer_count:
+          type: integer
+        mute_host_audio:
+          type: boolean
+
+    StartScreenShareRequest:
+      type: object
+      properties:
+        mute_host_audio:
+          type: boolean
+          default: false
+
+    HostAudioMuteRequest:
+      type: object
+      required:
+        - muted
+      properties:
+        muted:
+          type: boolean
 
     DisplayPresetInfo:
       type: object

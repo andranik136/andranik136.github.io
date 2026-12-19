@@ -14,6 +14,7 @@ import {
   Check,
   Copy,
   Cpu,
+  Eye,
   Gamepad2,
   Info,
   Laptop,
@@ -21,12 +22,17 @@ import {
   Lock,
   Monitor,
   Moon,
+  Radio,
   RefreshCw,
   RotateCcw,
   RotateCw,
   Server,
   ShieldCheck,
   Smartphone,
+  Square,
+  Users,
+  Volume2,
+  VolumeX,
   WifiOff,
 } from 'lucide-react';
 import {
@@ -35,6 +41,9 @@ import {
   fetchSetupState,
   fetchStatus,
   restartHostService,
+  setHostAudioMute,
+  startScreenShare,
+  stopScreenShare,
   switchSession,
   triggerPowerAction,
 } from './api';
@@ -121,6 +130,12 @@ function getInitialTab(): ViewTab {
   return host === '127.0.0.1' || host === 'localhost' ? 'host' : 'remote';
 }
 
+function getWatchTokenFromUrl(): string | null {
+  if (typeof window === 'undefined') return null;
+  const val = new URLSearchParams(window.location.search).get('watch')?.trim();
+  return val || null;
+}
+
 function formatSessionLabel(session: SessionMode): string {
   if (session === 'gamemode') return 'Game Mode';
   if (session === 'desktop') return 'KDE Desktop';
@@ -141,10 +156,14 @@ export default function App() {
   const [fetchError, setFetchError] = useState<string | null>(null);
 
   const [streaming, setStreaming] = useState(false);
+  const [watchingToken, setWatchingToken] = useState<string | null>(null);
+  const [urlWatchToken] = useState<string | null>(getWatchTokenFromUrl);
   const [selectedProfileId, setSelectedProfileId] = useState<StreamProfileId>(loadSavedTier);
 
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [copiedHost, setCopiedHost] = useState(false);
+  const [copiedWatchUrl, setCopiedWatchUrl] = useState(false);
+  const [shareMuteHost, setShareMuteHost] = useState(false);
   const [pendingPowerAction, setPendingPowerAction] = useState<PowerAction | null>(null);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ text: string; tone: 'info' | 'error' } | null>(null);
@@ -284,18 +303,86 @@ export default function App() {
     setStreaming(true);
   };
 
-  const handleCopyText = async (value: string, target: 'url' | 'host') => {
+  const handleCopyText = async (value: string, target: 'url' | 'host' | 'watch') => {
     try {
       await navigator.clipboard.writeText(value);
       if (target === 'url') {
         setCopiedUrl(true);
         window.setTimeout(() => setCopiedUrl(false), 2000);
+      } else if (target === 'watch') {
+        setCopiedWatchUrl(true);
+        window.setTimeout(() => setCopiedWatchUrl(false), 2000);
       } else {
         setCopiedHost(true);
         window.setTimeout(() => setCopiedHost(false), 2000);
       }
     } catch {
       // Ignore clipboard denials on insecure HTTP contexts.
+    }
+  };
+
+  const handleStartScreenShare = async () => {
+    setActionBusy('share-start');
+    setBanner(null);
+    try {
+      const info = await startScreenShare({ mute_host_audio: shareMuteHost });
+      setStatusData((prev) => (prev ? { ...prev, screen_share: info } : prev));
+      setBanner({
+        text: 'View-only screen share is live. Share the watch link with anyone on your Tailscale.',
+        tone: 'info',
+      });
+    } catch (err) {
+      setBanner({
+        text: err instanceof ApiError ? err.message : 'Unable to start screen share.',
+        tone: 'error',
+      });
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleStopScreenShare = async () => {
+    setActionBusy('share-stop');
+    setBanner(null);
+    try {
+      const info = await stopScreenShare();
+      setStatusData((prev) => (prev ? { ...prev, screen_share: info } : prev));
+      setBanner({ text: 'Screen share stopped and all viewers disconnected.', tone: 'info' });
+    } catch (err) {
+      setBanner({
+        text: err instanceof ApiError ? err.message : 'Unable to stop screen share.',
+        tone: 'error',
+      });
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleToggleShareMute = async () => {
+    const isActive = Boolean(statusData?.screen_share.active);
+    const nextMuted = isActive ? !statusData?.screen_share.mute_host_audio : !shareMuteHost;
+    setShareMuteHost(nextMuted);
+    if (!isActive) return;
+
+    setActionBusy('share-mute');
+    try {
+      const res = await setHostAudioMute({ muted: nextMuted });
+      setStatusData((prev) =>
+        prev
+          ? {
+              ...prev,
+              audio: res,
+              screen_share: { ...prev.screen_share, mute_host_audio: res.host_muted },
+            }
+          : prev,
+      );
+    } catch (err) {
+      setBanner({
+        text: err instanceof ApiError ? err.message : 'Unable to toggle host audio mute.',
+        tone: 'error',
+      });
+    } finally {
+      setActionBusy(null);
     }
   };
 
@@ -372,7 +459,89 @@ export default function App() {
     }
   };
 
-  if (setupState?.needs_onboarding && !onboardingDismissed && !streaming) {
+  if (streaming || watchingToken) {
+    const isReadOnly = Boolean(watchingToken);
+    return (
+      <StreamViewer
+        profile={activeProfile}
+        profiles={profiles}
+        encoder={statusData?.gpu.encoder ?? 'unknown'}
+        activeSession={statusData?.active_session ?? 'unknown'}
+        readOnly={isReadOnly}
+        shareToken={watchingToken}
+        initialHostMuted={isReadOnly ? statusData?.screen_share.mute_host_audio : true}
+        onProfileChange={setSelectedProfileId}
+        onSessionSwitched={(nextSession) => {
+          setStatusData((prev) => (prev ? { ...prev, active_session: nextSession } : prev));
+        }}
+        onDisconnect={() => {
+          setStreaming(false);
+          setWatchingToken(null);
+          void loadStatus(false);
+        }}
+      />
+    );
+  }
+
+  // Dedicated Discord-style read-only viewer landing screen when opened with ?watch=<token>.
+  if (urlWatchToken) {
+    const shareHost = statusData?.hostname ?? 'Host Computer';
+    const shareCount = statusData?.screen_share.viewer_count ?? 0;
+    const isLive = Boolean(statusData?.screen_share.active);
+    return (
+      <div className="app-bg safe-pt safe-pb flex min-h-dvh flex-col items-center justify-center text-zinc-100">
+        <div className="safe-px w-full max-w-md py-8">
+          <div className="rounded-3xl border border-zinc-800 bg-zinc-900/85 p-7 text-center shadow-2xl backdrop-blur-xl">
+            <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl border border-amber-500/35 bg-amber-500/15 text-amber-300">
+              <Eye className="h-7 w-7" />
+            </div>
+
+            <div className="mt-5 inline-flex items-center gap-2 rounded-full border border-zinc-700/80 bg-zinc-950/70 px-3 py-1 text-xs text-zinc-300">
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  isLive ? 'bg-emerald-400' : 'bg-zinc-500'
+                }`}
+                aria-hidden="true"
+              />
+              <span className="font-medium text-zinc-100">
+                {loading ? 'Checking…' : isLive ? 'Live' : 'Offline'}
+              </span>
+              <span className="text-zinc-600">·</span>
+              <span>View Only</span>
+              {isLive && shareCount > 0 && (
+                <>
+                  <span className="text-zinc-600">·</span>
+                  <span className="font-mono text-[11px]">{shareCount} watching</span>
+                </>
+              )}
+            </div>
+
+            <h1 className="mt-4 text-2xl font-semibold tracking-tight text-zinc-50">
+              {shareHost}
+            </h1>
+            <p className="mt-2 text-xs leading-relaxed text-zinc-400">
+              Shared over Tailscale with audio passthrough and zero mouse or keyboard control.
+            </p>
+
+            <button
+              type="button"
+              onClick={() => setWatchingToken(urlWatchToken)}
+              className="mt-6 inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-emerald-500 px-5 py-3.5 text-sm font-semibold text-zinc-950 shadow-lg transition hover:bg-emerald-400"
+            >
+              <Eye className="h-4 w-4" />
+              <span>Watch Stream</span>
+            </button>
+
+            <p className="mt-4 text-[11px] text-zinc-500">
+              Pinch with 2 fingers to zoom · Audio button controls volume
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (setupState?.needs_onboarding && !onboardingDismissed) {
     return (
       <OnboardingWizard
         initialState={setupState}
@@ -382,25 +551,6 @@ export default function App() {
           void loadStatus(false);
         }}
         onSkip={() => setOnboardingDismissed(true)}
-      />
-    );
-  }
-
-  if (streaming) {
-    return (
-      <StreamViewer
-        profile={activeProfile}
-        profiles={profiles}
-        encoder={statusData?.gpu.encoder ?? 'unknown'}
-        activeSession={statusData?.active_session ?? 'unknown'}
-        onProfileChange={setSelectedProfileId}
-        onSessionSwitched={(nextSession) => {
-          setStatusData((prev) => (prev ? { ...prev, active_session: nextSession } : prev));
-        }}
-        onDisconnect={() => {
-          setStreaming(false);
-          void loadStatus(false);
-        }}
       />
     );
   }
@@ -721,6 +871,23 @@ export default function App() {
                 );
               })}
             </div>
+
+            {statusData?.screen_share.active && statusData.screen_share.token && (
+              <button
+                type="button"
+                onClick={() => setWatchingToken(statusData.screen_share.token)}
+                className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs font-medium text-amber-200 transition hover:bg-amber-500/20"
+              >
+                <Eye className="h-3.5 w-3.5" />
+                <span>
+                  Join Live Screen Share (View Only
+                  {statusData.screen_share.viewer_count > 0
+                    ? ` · ${statusData.screen_share.viewer_count} watching`
+                    : ''}
+                  )
+                </span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -956,6 +1123,161 @@ export default function App() {
                       </dd>
                     </div>
                   </dl>
+                </section>
+
+                {/* Screen Share (View Only) card */}
+                <section className="rounded-2xl border border-zinc-800 bg-zinc-900/75 p-6 shadow-xl">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <h2 className="text-sm font-semibold text-zinc-100">
+                          Screen Share (View Only)
+                        </h2>
+                        {statusData?.screen_share.active && (
+                          <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                            Live · {statusData.screen_share.viewer_count} watching
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-xs text-zinc-400">
+                        Share your screen with audio to multiple Tailscale viewers — no mouse or
+                        keyboard control.
+                      </p>
+                    </div>
+                    <Users className="h-4 w-4 shrink-0 text-zinc-500" />
+                  </div>
+
+                  {statusData?.screen_share.active && statusData.screen_share.token ? (
+                    <div className="mt-5 space-y-4">
+                      {(() => {
+                        const shareUrl =
+                          statusData.screen_share.watch_url ??
+                          `${window.location.origin}/?watch=${encodeURIComponent(
+                            statusData.screen_share.token,
+                          )}`;
+                        return (
+                          <div className="flex flex-col items-center gap-4 sm:flex-row sm:items-start">
+                            <div className="shrink-0 rounded-xl bg-white p-2.5 shadow ring-1 ring-white/10">
+                              <QRCodeSVG
+                                value={shareUrl}
+                                size={108}
+                                level="M"
+                                bgColor="#ffffff"
+                                fgColor="#09090b"
+                              />
+                            </div>
+                            <div className="min-w-0 flex-1 space-y-2.5 text-xs">
+                              <div className="flex items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-950/90 px-3 py-2">
+                                <code className="min-w-0 flex-1 truncate font-mono text-[11px] text-amber-300">
+                                  {shareUrl}
+                                </code>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCopyText(shareUrl, 'watch')}
+                                  aria-label="Copy watch link"
+                                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-zinc-800 bg-zinc-900 text-zinc-300 transition hover:bg-zinc-800"
+                                >
+                                  {copiedWatchUrl ? (
+                                    <Check className="h-3 w-3 text-emerald-400" />
+                                  ) : (
+                                    <Copy className="h-3 w-3" />
+                                  )}
+                                </button>
+                              </div>
+
+                              <div className="flex flex-wrap gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCopyText(shareUrl, 'watch')}
+                                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-800 px-3 py-2 font-medium text-zinc-100 transition hover:bg-zinc-700"
+                                >
+                                  {copiedWatchUrl ? (
+                                    <>
+                                      <Check className="h-3.5 w-3.5 text-emerald-400" />
+                                      Copied
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="h-3.5 w-3.5" />
+                                      Copy Watch Link
+                                    </>
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleStopScreenShare()}
+                                  disabled={actionBusy !== null}
+                                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-red-500/30 bg-red-500/15 px-3 py-2 font-semibold text-red-300 transition hover:bg-red-500/25 disabled:opacity-50"
+                                >
+                                  {actionBusy === 'share-stop' ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <Square className="h-3 w-3 fill-current" />
+                                  )}
+                                  Stop Sharing
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })()}
+
+                      <div className="flex items-center justify-between gap-3 border-t border-zinc-800/80 pt-3 text-xs">
+                        <span className="inline-flex items-center gap-2 text-zinc-300">
+                          {statusData.screen_share.mute_host_audio ? (
+                            <VolumeX className="h-3.5 w-3.5 text-emerald-400" />
+                          ) : (
+                            <Volume2 className="h-3.5 w-3.5 text-zinc-400" />
+                          )}
+                          Mute host speakers while sharing
+                        </span>
+                        <button
+                          type="button"
+                          disabled={actionBusy !== null}
+                          aria-pressed={statusData.screen_share.mute_host_audio}
+                          onClick={() => void handleToggleShareMute()}
+                          className={`rounded-full px-3 py-1 text-xs font-medium transition disabled:opacity-60 ${
+                            statusData.screen_share.mute_host_audio
+                              ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
+                              : 'bg-zinc-800 text-zinc-400 ring-1 ring-zinc-700 hover:bg-zinc-700 hover:text-zinc-200'
+                          }`}
+                        >
+                          {statusData.screen_share.mute_host_audio ? 'On' : 'Off'}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="mt-5 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                      <button
+                        type="button"
+                        aria-pressed={shareMuteHost}
+                        onClick={() => void handleToggleShareMute()}
+                        className="inline-flex items-center gap-2 self-start rounded-xl border border-zinc-800 bg-zinc-950/70 px-3 py-2 text-xs text-zinc-300 transition hover:border-zinc-700"
+                      >
+                        {shareMuteHost ? (
+                          <VolumeX className="h-3.5 w-3.5 text-emerald-400" />
+                        ) : (
+                          <Volume2 className="h-3.5 w-3.5 text-zinc-400" />
+                        )}
+                        <span>Mute host speakers: {shareMuteHost ? 'On' : 'Off'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => void handleStartScreenShare()}
+                        disabled={actionBusy !== null}
+                        className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-xs font-semibold text-zinc-950 shadow transition hover:bg-emerald-400 disabled:opacity-60"
+                      >
+                        {actionBusy === 'share-start' ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Radio className="h-3.5 w-3.5" />
+                        )}
+                        <span>Start Screen Share</span>
+                      </button>
+                    </div>
+                  )}
                 </section>
 
                 {/* Host Controls card */}

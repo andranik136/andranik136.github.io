@@ -8,10 +8,12 @@ import logging
 import os
 import pwd
 import re
+import secrets
 import shutil
 import socket
 import subprocess
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -21,9 +23,10 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from audio import HostAudioManager
 from display import DisplayManager, DisplayPresetId
 from portal import PortalSession
-from webrtc_streamer import WebRTCPeerSession, detect_gst_encoder
+from webrtc_streamer import PeerMode, StreamHub, detect_gst_encoder
 
 logger = logging.getLogger("bazzite_remote.api")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -138,11 +141,34 @@ class StreamProfile(BaseModel):
     description: str
 
 
+class AudioInfo(BaseModel):
+    available: bool
+    host_muted: bool
+
+
+class ScreenShareInfo(BaseModel):
+    active: bool
+    token: str | None = None
+    watch_url: str | None = None
+    viewer_count: int = 0
+    mute_host_audio: bool = False
+
+
+class StartScreenShareRequest(BaseModel):
+    mute_host_audio: bool = False
+
+
+class HostAudioMuteRequest(BaseModel):
+    muted: bool
+
+
 class StatusResponse(BaseModel):
     hostname: str
     online: bool
     gpu: GpuInfo
     portal: PortalInfo
+    audio: AudioInfo
+    screen_share: ScreenShareInfo
     active_session: Literal["desktop", "gamemode", "unknown"]
     tailscale: TailscaleInfo
     default_profile: Literal["performance", "standard", "quality"] = "standard"
@@ -247,8 +273,28 @@ class ErrorResponse(BaseModel):
 
 _portal = PortalSession(_get_portal_token_path())
 _display = DisplayManager(_get_config_dir())
-_active_stream: WebRTCPeerSession | None = None
+_audio = HostAudioManager(_get_config_dir())
+_hub = StreamHub()
 _stream_lock = asyncio.Lock()
+_share_state: dict[str, Any] = {
+    "active": False,
+    "token": None,
+    "mute_host_audio": False,
+}
+_watch_sockets: dict[str, WebSocket] = {}
+
+
+def _build_screen_share_info(ts_hostname: str | None) -> ScreenShareInfo:
+    active = bool(_share_state["active"])
+    token = str(_share_state["token"]) if active and _share_state["token"] else None
+    watch_url = f"https://{ts_hostname}/?watch={token}" if (active and token and ts_hostname) else None
+    return ScreenShareInfo(
+        active=active,
+        token=token,
+        watch_url=watch_url,
+        viewer_count=_hub.viewer_count(),
+        mute_host_audio=bool(_share_state["mute_host_audio"]),
+    )
 
 
 def _default_profiles() -> list[StreamProfile]:
@@ -629,23 +675,29 @@ def _detect_active_session() -> Literal["desktop", "gamemode", "unknown"]:
 # FastAPI application & API v1 routes
 # ---------------------------------------------------------------------------
 
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    # Clean up any leftover virtual audio sink from a prior crash/restart.
+    await asyncio.to_thread(_audio.restore)
+    try:
+        yield
+    finally:
+        await _hub.kick_mode("watch")
+        await _hub.kick_mode("control")
+        await asyncio.to_thread(_audio.restore)
+        await asyncio.to_thread(_display.restore_if_needed)
+        _portal.close()
+
+
 app = FastAPI(
     title="Bazzite Remote Control Plane API",
-    version="2.0.0",
+    version="2.1.0",
     description=(
         "Self-contained Bazzite Remote API backed by KDE RemoteDesktop/ScreenCast "
-        "portals, PipeWire, and GStreamer hardware-encoded WebRTC."
+        "portals, PipeWire video/audio, and aiortc WebRTC multi-viewer streaming."
     ),
+    lifespan=_lifespan,
 )
-
-
-@app.on_event("shutdown")
-async def _shutdown_cleanup() -> None:
-    global _active_stream
-    if _active_stream is not None:
-        await _active_stream.stop()
-        _active_stream = None
-    _portal.close()
 
 
 @app.get(
@@ -674,6 +726,11 @@ async def get_status() -> StatusResponse:
             height=portal_status.height,
             detail=portal_status.detail,
         ),
+        audio=AudioInfo(
+            available=_audio.is_available(),
+            host_muted=_audio.is_host_muted(),
+        ),
+        screen_share=_build_screen_share_info(ts_hostname),
         active_session=_detect_active_session(),
         tailscale=TailscaleInfo(
             hostname=ts_hostname,
@@ -1076,6 +1133,89 @@ async def set_display_preset(payload: DisplayPresetRequest) -> DisplayPresetsRes
     return DisplayPresetsResponse(**data)
 
 
+@app.post(
+    "/api/v1/share/start",
+    response_model=ScreenShareInfo,
+    responses={
+        500: {"model": ErrorResponse, "description": "Failed to authorize screen sharing"},
+    },
+    tags=["Share"],
+    summary="Start a multi-viewer read-only screen share session",
+)
+async def start_screen_share(payload: StartScreenShareRequest) -> ScreenShareInfo:
+    try:
+        await asyncio.to_thread(_portal.ensure_session)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=str(exc),
+        ) from exc
+
+    async with _stream_lock:
+        if not _share_state["active"] or not _share_state["token"]:
+            _share_state["token"] = secrets.token_urlsafe(8)
+        _share_state["active"] = True
+        _share_state["mute_host_audio"] = bool(payload.mute_host_audio)
+
+    ts_hostname, _ = await asyncio.to_thread(_read_tailscale_info)
+    return _build_screen_share_info(ts_hostname)
+
+
+@app.post(
+    "/api/v1/share/stop",
+    response_model=ScreenShareInfo,
+    tags=["Share"],
+    summary="Stop screen sharing and disconnect all view-only viewers",
+)
+async def stop_screen_share() -> ScreenShareInfo:
+    async with _stream_lock:
+        _share_state["active"] = False
+        _share_state["token"] = None
+        _share_state["mute_host_audio"] = False
+        await _hub.kick_mode("watch", reason="Host stopped screen sharing.")
+        sockets = list(_watch_sockets.values())
+        _watch_sockets.clear()
+        is_empty = not _hub.has_peers()
+
+    for ws in sockets:
+        try:
+            await ws.close(code=1000)
+        except Exception:
+            pass
+
+    if is_empty:
+        await asyncio.to_thread(_audio.restore)
+        await asyncio.to_thread(_display.restore_if_needed)
+    else:
+        _hub.broadcast_signal({"type": "viewers", "count": 0})
+
+    ts_hostname, _ = await asyncio.to_thread(_read_tailscale_info)
+    return _build_screen_share_info(ts_hostname)
+
+
+@app.post(
+    "/api/v1/audio/host-mute",
+    response_model=AudioInfo,
+    tags=["Audio"],
+    summary="Mute or unmute host speakers while streaming audio to remote clients",
+)
+async def set_host_audio_mute(payload: HostAudioMuteRequest) -> AudioInfo:
+    async with _stream_lock:
+        has_peers = _hub.has_peers()
+        if _share_state["active"]:
+            _share_state["mute_host_audio"] = bool(payload.muted)
+
+    if has_peers:
+        monitor = await asyncio.to_thread(_audio.acquire, bool(payload.muted))
+        _hub.switch_audio_device(monitor)
+    elif payload.muted:
+        await asyncio.to_thread(_audio.acquire, True)
+    else:
+        await asyncio.to_thread(_audio.restore)
+
+    return AudioInfo(available=_audio.is_available(), host_muted=_audio.is_host_muted())
+
+
 # ---------------------------------------------------------------------------
 # WebRTC Signaling & Input WebSocket (/api/v1/stream/ws)
 # ---------------------------------------------------------------------------
@@ -1083,20 +1223,37 @@ async def set_display_preset(payload: DisplayPresetRequest) -> DisplayPresetsRes
 
 @app.websocket("/api/v1/stream/ws")
 async def stream_websocket(websocket: WebSocket) -> None:
-    global _active_stream
     await websocket.accept()
 
+    raw_mode = websocket.query_params.get("mode", "control").strip().lower()
+    mode: PeerMode = "watch" if raw_mode == "watch" else "control"
+    token = websocket.query_params.get("token", "")
     profile_id = websocket.query_params.get("profile", "standard")
     fps, bitrate_kbps = _profile_params(profile_id)
+    mute_param = websocket.query_params.get("mute_host")
     loop = asyncio.get_running_loop()
+    peer_id = f"{mode}-{secrets.token_hex(6)}"
+
+    # Enforce view-only share token before attaching to host media.
+    if mode == "watch":
+        share_active = bool(_share_state["active"])
+        share_token = str(_share_state["token"] or "")
+        if not share_active or not share_token or not secrets.compare_digest(token, share_token):
+            await _safe_ws_send(
+                websocket,
+                {"type": "error", "message": "Screen share is not active or this link has expired."},
+            )
+            await websocket.close(code=1008)
+            return
 
     def _send_signal(msg: dict[str, Any]) -> None:
         asyncio.run_coroutine_threadsafe(_safe_ws_send(websocket, msg), loop)
 
     def _handle_input(msg: dict[str, Any]) -> None:
-        _portal.dispatch_input(msg)
+        if mode == "control":
+            _portal.dispatch_input(msg)
 
-    session: WebRTCPeerSession | None = None
+    joined = False
     try:
         await _safe_ws_send(websocket, {"type": "status", "message": "Requesting KDE screen sharing…"})
         pw_fd, node_id, width, height = await asyncio.to_thread(_portal.ensure_session)
@@ -1104,28 +1261,59 @@ async def stream_websocket(websocket: WebSocket) -> None:
             websocket,
             {
                 "type": "status",
-                "message": f"Starting {fps} FPS WebRTC stream ({width}×{height})…",
+                "message": (
+                    f"Joining screen share ({width}×{height})…"
+                    if mode == "watch"
+                    else f"Starting {fps} FPS WebRTC stream ({width}×{height})…"
+                ),
                 "width": width,
                 "height": height,
             },
         )
 
-        async with _stream_lock:
-            if _active_stream is not None:
-                await _active_stream.stop()
-                _active_stream = None
+        if mute_param is not None:
+            desired_mute_host = mute_param in ("1", "true", "yes")
+        elif mode == "control":
+            desired_mute_host = True
+        else:
+            desired_mute_host = bool(_share_state["mute_host_audio"])
 
-            session = WebRTCPeerSession(
+        async with _stream_lock:
+            if mode == "watch":
+                if not _share_state["active"]:
+                    await _safe_ws_send(
+                        websocket,
+                        {"type": "error", "message": "Host stopped screen sharing."},
+                    )
+                    await websocket.close(code=1000)
+                    return
+                _watch_sockets[peer_id] = websocket
+            else:
+                await _hub.kick_mode("control", reason="Replaced by another control session.")
+                _portal.release_all_inputs()
+
+            # Only re-route audio when starting the first peer, or when a control peer joins explicitly.
+            audio_device: str | None
+            if not _hub.has_peers() or mode == "control":
+                audio_device = await asyncio.to_thread(_audio.acquire, desired_mute_host)
+            else:
+                audio_device = None
+
+            await _hub.add_peer(
+                peer_id=peer_id,
+                mode=mode,
                 pipewire_fd=pw_fd,
                 node_id=node_id,
                 fps=fps,
                 bitrate_kbps=bitrate_kbps,
+                audio_device=audio_device,
                 on_signal=_send_signal,
-                on_input=_handle_input,
+                on_input=_handle_input if mode == "control" else None,
                 on_resize=_portal.update_stream_size,
             )
-            await session.start()
-            _active_stream = session
+            joined = True
+
+        _hub.broadcast_signal({"type": "viewers", "count": _hub.viewer_count()})
 
         while True:
             raw = await websocket.receive_text()
@@ -1138,28 +1326,37 @@ async def stream_websocket(websocket: WebSocket) -> None:
 
             msg_type = msg.get("type")
             if msg_type == "answer" and isinstance(msg.get("sdp"), str):
-                await session.set_remote_answer(msg["sdp"])
+                await _hub.set_remote_answer(peer_id, msg["sdp"])
             elif msg_type == "ice" and isinstance(msg.get("candidate"), str):
-                await session.add_ice_candidate(msg["candidate"], int(msg.get("sdpMLineIndex", 0)))
-            elif msg_type == "profile":
-                new_fps, new_bitrate = _profile_params(str(msg.get("profile", "standard")))
-                session.update_profile(new_fps, new_bitrate)
-            elif msg_type == "input":
-                _portal.dispatch_input(msg)
-            elif msg_type == "clipboard" and isinstance(msg.get("text"), str):
-                await _write_host_clipboard(msg["text"])
+                await _hub.add_ice_candidate(
+                    peer_id, msg["candidate"], int(msg.get("sdpMLineIndex", 0))
+                )
+            elif mode == "control":
+                # Security boundary: ignore profile/input/clipboard from view-only peers.
+                if msg_type == "profile":
+                    new_fps, new_bitrate = _profile_params(str(msg.get("profile", "standard")))
+                    _hub.update_profile(new_fps, new_bitrate)
+                elif msg_type == "input":
+                    _portal.dispatch_input(msg)
+                elif msg_type == "clipboard" and isinstance(msg.get("text"), str):
+                    await _write_host_clipboard(msg["text"])
     except WebSocketDisconnect:
         pass
     except Exception as exc:
         logger.exception("WebRTC stream session error")
         await _safe_ws_send(websocket, {"type": "error", "message": str(exc)})
     finally:
-        if session is not None:
-            async with _stream_lock:
-                await session.stop()
-                if _active_stream is session:
-                    _active_stream = None
-        await asyncio.to_thread(_display.restore_if_needed)
+        if mode == "control":
+            _portal.release_all_inputs()
+        async with _stream_lock:
+            _watch_sockets.pop(peer_id, None)
+            is_empty = await _hub.remove_peer(peer_id) if joined else (not _hub.has_peers())
+            viewer_cnt = _hub.viewer_count()
+        if not is_empty and mode == "watch":
+            _hub.broadcast_signal({"type": "viewers", "count": viewer_cnt})
+        if is_empty:
+            await asyncio.to_thread(_audio.restore)
+            await asyncio.to_thread(_display.restore_if_needed)
 
 
 async def _safe_ws_send(websocket: WebSocket, payload: dict[str, Any]) -> None:

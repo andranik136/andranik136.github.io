@@ -9,6 +9,7 @@ Terminal=false
 Categories=Network;RemoteAccess;Utility;
 Keywords=remote;desktop;stream;tailscale;bazzite;webrtc;
 StartupNotify=false
+StartupWMClass=io.github.andranik136.RemoteDesktop
 Actions=CopyUrl;RestartService;
 
 [Desktop Action CopyUrl]

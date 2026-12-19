@@ -113,9 +113,13 @@ class BazziteRemoteTray:
         self._menu.append(Gtk.SeparatorMenuItem())
 
         # Quick launch & share shortcuts
-        open_item = Gtk.MenuItem(label="Open Dashboard")
+        open_item = Gtk.MenuItem(label="Open Remote Desktop")
         open_item.connect("activate", self._on_open_dashboard)
         self._menu.append(open_item)
+
+        browser_item = Gtk.MenuItem(label="Open in Web Browser")
+        browser_item.connect("activate", self._on_open_browser)
+        self._menu.append(browser_item)
 
         copy_item = Gtk.MenuItem(label="Copy Remote URL")
         copy_item.connect("activate", self._on_copy_url)
@@ -215,6 +219,18 @@ class BazziteRemoteTray:
         return False
 
     def _on_open_dashboard(self, _item: Gtk.MenuItem) -> None:
+        launcher = os.path.expanduser("~/.local/bin/bazzite-remote")
+        if os.path.isfile(launcher) and os.access(launcher, os.X_OK):
+            subprocess.Popen(
+                [launcher],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return
+        self._on_open_browser(_item)
+
+    def _on_open_browser(self, _item: Gtk.MenuItem) -> None:
         url = self._resolve_url()
         xdg_open = shutil.which("xdg-open")
         if xdg_open:

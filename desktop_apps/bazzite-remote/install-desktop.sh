@@ -50,8 +50,9 @@ main() {
         gio set "${DESKTOP_DIR}/bazzite-remote.desktop" metadata::trusted true 2>/dev/null || true
     fi
 
-    log "Installing system tray daemon and systemd user unit..."
+    log "Installing system tray daemon, native window, and systemd user unit..."
     install -m 0644 "${REPO_DIR}/control-plane/tray.py" "${CONTROL_PLANE_DEST}/tray.py"
+    install -m 0755 "${REPO_DIR}/control-plane/window.py" "${CONTROL_PLANE_DEST}/window.py"
     install -m 0644 "${REPO_DIR}/systemd/bazzite-remote-tray.service" "${SYSTEMD_USER_DIR}/bazzite-remote-tray.service"
 
     # Refresh desktop & icon caches best-effort.
