@@ -1,0 +1,1042 @@
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from 'react';
+import { QRCodeSVG } from 'qrcode.react';
+import {
+  AlertCircle,
+  ArrowUpRight,
+  Check,
+  Copy,
+  Cpu,
+  Gamepad2,
+  Info,
+  Laptop,
+  Loader2,
+  Lock,
+  Monitor,
+  Moon,
+  RefreshCw,
+  RotateCcw,
+  Server,
+  ShieldCheck,
+  Smartphone,
+  WifiOff,
+} from 'lucide-react';
+import {
+  ApiError,
+  authorizePortal,
+  fetchSetupState,
+  fetchStatus,
+  switchSession,
+  triggerPowerAction,
+} from './api';
+import { InfoView } from './components/InfoView';
+import { OnboardingWizard } from './components/OnboardingWizard';
+import { StreamViewer } from './components/StreamViewer';
+import type {
+  PowerAction,
+  SessionMode,
+  SetupStateResponse,
+  StatusResponse,
+  StreamProfile,
+  StreamProfileId,
+} from './types';
+
+type ViewTab = 'remote' | 'host';
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
+
+const FALLBACK_PROFILES: StreamProfile[] = [
+  {
+    id: 'desktop',
+    label: 'Desktop',
+    fps: 30,
+    bitrate_kbps: 6000,
+    bitrate_mbps: 6,
+    is_default: true,
+    description: 'Sharp text, smooth scrolling, and low battery draw.',
+  },
+  {
+    id: 'gaming',
+    label: 'High Frame Rate / Gaming',
+    fps: 60,
+    bitrate_kbps: 25000,
+    bitrate_mbps: 25,
+    is_default: false,
+    description: 'Low-latency 60 FPS+ preset for games and fast motion.',
+  },
+];
+
+const STATUS_POLL_INTERVAL_MS = 15_000;
+
+function getInitialTab(): ViewTab {
+  if (typeof window === 'undefined') return 'remote';
+  const host = window.location.hostname;
+  return host === '127.0.0.1' || host === 'localhost' ? 'host' : 'remote';
+}
+
+function formatSessionLabel(session: SessionMode): string {
+  if (session === 'gamemode') return 'Game Mode';
+  if (session === 'desktop') return 'KDE Desktop';
+  return 'Unknown';
+}
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<ViewTab>(getInitialTab);
+  const [infoOpen, setInfoOpen] = useState(false);
+  const [installPromptEvent, setInstallPromptEvent] =
+    useState<BeforeInstallPromptEvent | null>(null);
+  const [isStandalonePwa, setIsStandalonePwa] = useState(false);
+  const [statusData, setStatusData] = useState<StatusResponse | null>(null);
+  const [setupState, setSetupState] = useState<SetupStateResponse | null>(null);
+  const [onboardingDismissed, setOnboardingDismissed] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+
+  const [streaming, setStreaming] = useState(false);
+  const [selectedProfileId, setSelectedProfileId] = useState<StreamProfileId>('desktop');
+
+  const [copiedUrl, setCopiedUrl] = useState(false);
+  const [copiedHost, setCopiedHost] = useState(false);
+  const [pendingPowerAction, setPendingPowerAction] = useState<PowerAction | null>(null);
+  const [actionBusy, setActionBusy] = useState<string | null>(null);
+  const [banner, setBanner] = useState<{ text: string; tone: 'info' | 'error' } | null>(null);
+
+  const remoteTabRef = useRef<HTMLButtonElement | null>(null);
+  const hostTabRef = useRef<HTMLButtonElement | null>(null);
+  const powerDialogRef = useRef<HTMLDialogElement | null>(null);
+
+  const remoteTabId = useId();
+  const hostTabId = useId();
+  const powerTitleId = useId();
+
+  const loadStatus = useCallback(async (isInitial = false) => {
+    if (isInitial) {
+      setLoading(true);
+    } else {
+      setRefreshing(true);
+    }
+
+    try {
+      const [data, setup] = await Promise.all([
+        fetchStatus(),
+        isInitial ? fetchSetupState().catch(() => null) : Promise.resolve(null),
+      ]);
+      setStatusData(data);
+      if (setup) {
+        setSetupState(setup);
+      }
+      setFetchError(null);
+    } catch (err) {
+      setFetchError(
+        err instanceof ApiError ? err.message : 'Unable to reach host service.',
+      );
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadStatus(true);
+  }, [loadStatus]);
+
+  useEffect(() => {
+    const standalone =
+      window.matchMedia('(display-mode: standalone)').matches ||
+      Boolean((window.navigator as { standalone?: boolean }).standalone);
+    setIsStandalonePwa(standalone);
+
+    const onBeforeInstall = (event: Event) => {
+      event.preventDefault();
+      setInstallPromptEvent(event as BeforeInstallPromptEvent);
+    };
+    const onAppInstalled = () => {
+      setInstallPromptEvent(null);
+      setIsStandalonePwa(true);
+    };
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    window.addEventListener('appinstalled', onAppInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+      window.removeEventListener('appinstalled', onAppInstalled);
+    };
+  }, []);
+
+  const handleInstallPwa = async () => {
+    if (!installPromptEvent) return;
+    await installPromptEvent.prompt();
+    const { outcome } = await installPromptEvent.userChoice;
+    if (outcome === 'accepted') {
+      setInstallPromptEvent(null);
+      setIsStandalonePwa(true);
+    }
+  };
+
+  useEffect(() => {
+    if (streaming) return;
+    const timer = window.setInterval(() => {
+      void loadStatus(false);
+    }, STATUS_POLL_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [streaming, loadStatus]);
+
+  useEffect(() => {
+    const dialog = powerDialogRef.current;
+    if (!dialog) return;
+
+    if (pendingPowerAction && !dialog.open) {
+      dialog.showModal();
+    } else if (!pendingPowerAction && dialog.open) {
+      dialog.close();
+    }
+  }, [pendingPowerAction]);
+
+  const profiles = statusData?.profiles?.length ? statusData.profiles : FALLBACK_PROFILES;
+
+  const desktopProfile = useMemo(
+    () => profiles.find((item) => item.id === 'desktop') ?? FALLBACK_PROFILES[0],
+    [profiles],
+  );
+  const gamingProfile = useMemo(
+    () => profiles.find((item) => item.id === 'gaming') ?? FALLBACK_PROFILES[1],
+    [profiles],
+  );
+  const activeProfile = selectedProfileId === 'gaming' ? gamingProfile : desktopProfile;
+
+  const handleTabKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+      event.preventDefault();
+      const next: ViewTab = activeTab === 'remote' ? 'host' : 'remote';
+      setActiveTab(next);
+      (next === 'remote' ? remoteTabRef : hostTabRef).current?.focus();
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      setActiveTab('remote');
+      remoteTabRef.current?.focus();
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      setActiveTab('host');
+      hostTabRef.current?.focus();
+    }
+  };
+
+  const handleLaunchStream = (profileId: StreamProfileId) => {
+    setSelectedProfileId(profileId);
+    setBanner(null);
+    setStreaming(true);
+  };
+
+  const handleCopyText = async (value: string, target: 'url' | 'host') => {
+    try {
+      await navigator.clipboard.writeText(value);
+      if (target === 'url') {
+        setCopiedUrl(true);
+        window.setTimeout(() => setCopiedUrl(false), 2000);
+      } else {
+        setCopiedHost(true);
+        window.setTimeout(() => setCopiedHost(false), 2000);
+      }
+    } catch {
+      // Ignore clipboard denials on insecure HTTP contexts.
+    }
+  };
+
+  const handleAuthorizePortal = async () => {
+    setActionBusy('portal');
+    setBanner(null);
+    try {
+      const response = await authorizePortal();
+      setBanner({ text: response.message, tone: 'info' });
+      void loadStatus(false);
+    } catch (err) {
+      setBanner({
+        text: err instanceof ApiError ? err.message : 'Unable to authorize screen sharing.',
+        tone: 'error',
+      });
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleSwitchSession = async () => {
+    const target = statusData?.active_session === 'gamemode' ? 'plasma' : 'gamescope';
+    setActionBusy('session');
+    setBanner(null);
+    try {
+      const response = await switchSession(target);
+      setBanner({ text: response.message, tone: 'info' });
+      void loadStatus(false);
+    } catch (err) {
+      setBanner({
+        text: err instanceof ApiError ? err.message : 'Unable to switch host session.',
+        tone: 'error',
+      });
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleConfirmPowerAction = async () => {
+    const action = pendingPowerAction;
+    if (!action) return;
+
+    setPendingPowerAction(null);
+    setActionBusy(action);
+    setBanner(null);
+    try {
+      const response = await triggerPowerAction(action);
+      setBanner({ text: response.message, tone: 'info' });
+    } catch (err) {
+      setBanner({
+        text: err instanceof ApiError ? err.message : `Failed to ${action} host.`,
+        tone: 'error',
+      });
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  if (setupState?.needs_onboarding && !onboardingDismissed && !streaming) {
+    return (
+      <OnboardingWizard
+        initialState={setupState}
+        onStateChange={setSetupState}
+        onComplete={() => {
+          setOnboardingDismissed(true);
+          void loadStatus(false);
+        }}
+        onSkip={() => setOnboardingDismissed(true)}
+      />
+    );
+  }
+
+  if (streaming) {
+    return (
+      <StreamViewer
+        profile={activeProfile}
+        profiles={profiles}
+        encoder={statusData?.gpu.encoder ?? 'unknown'}
+        activeSession={statusData?.active_session ?? 'unknown'}
+        onProfileChange={setSelectedProfileId}
+        onSessionSwitched={(nextSession) => {
+          setStatusData((prev) => (prev ? { ...prev, active_session: nextSession } : prev));
+        }}
+        onDisconnect={() => {
+          setStreaming(false);
+          void loadStatus(false);
+        }}
+      />
+    );
+  }
+
+  const hostOnline = Boolean(statusData?.online && !fetchError);
+  const gpu = statusData?.gpu;
+  const portal = statusData?.portal;
+  const hostName = statusData?.hostname ?? 'Bazzite Host';
+  const tsHostname = statusData?.tailscale.hostname ?? null;
+  const webUrl = statusData?.tailscale.web_url ?? null;
+  const isInsecureHttp =
+    typeof window !== 'undefined' && window.location.protocol === 'http:' && Boolean(webUrl);
+
+  const encoderBadge =
+    gpu?.encoder === 'nvenc'
+      ? 'NVENC'
+      : gpu?.encoder === 'vaapi'
+        ? 'VAAPI'
+        : gpu?.encoder === 'x264'
+          ? 'x264'
+          : 'Auto';
+
+  const portalReady = Boolean(portal?.has_restore_token || portal?.state === 'ready');
+  const sessionLabel = formatSessionLabel(statusData?.active_session ?? 'unknown');
+  const switchTargetLabel =
+    statusData?.active_session === 'gamemode' ? 'KDE Desktop' : 'Game Mode';
+
+  return (
+    <div className="app-bg min-h-dvh text-zinc-100">
+      {/* Sticky full-width top navigation bar (extends cleanly under iOS Dynamic Island) */}
+      <header className="safe-pt sticky top-0 z-30 border-b border-zinc-800/80 bg-zinc-950/85 backdrop-blur-xl">
+        <div className="safe-px mx-auto flex h-14 max-w-5xl items-center justify-between gap-2 sm:gap-3 sm:px-6">
+          {/* Brand */}
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 shadow-inner">
+              <Monitor className="h-4 w-4 text-emerald-400" />
+            </div>
+            <div className="hidden items-center gap-2 sm:flex">
+              <span className="truncate text-sm font-semibold tracking-tight text-zinc-100">
+                Remote Desktop
+              </span>
+              <span
+                title={loading ? 'Checking status' : hostOnline ? 'Host online' : 'Host offline'}
+                className={`h-2 w-2 rounded-full ${
+                  loading
+                    ? 'animate-pulse bg-zinc-500'
+                    : hostOnline
+                      ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.65)]'
+                      : 'bg-red-400'
+                }`}
+                aria-hidden="true"
+              />
+            </div>
+          </div>
+
+          {/* Centered top tab switcher: Remote / Host */}
+          <div
+            role="tablist"
+            aria-label="View mode"
+            onKeyDown={handleTabKeyDown}
+            className="flex items-center gap-1 rounded-xl border border-zinc-800/90 bg-zinc-900/90 p-1"
+          >
+            <button
+              ref={remoteTabRef}
+              id={remoteTabId}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'remote'}
+              tabIndex={activeTab === 'remote' ? 0 : -1}
+              onClick={() => {
+                setInfoOpen(false);
+                setActiveTab('remote');
+              }}
+              className={`relative inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition sm:px-3.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-500 ${
+                activeTab === 'remote' && !infoOpen
+                  ? 'bg-zinc-800 text-zinc-100 shadow-sm after:absolute after:inset-x-2.5 after:bottom-0 after:border-b-2 after:border-emerald-400 sm:after:inset-x-3'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <Smartphone className="h-3.5 w-3.5" />
+              <span>Remote</span>
+            </button>
+
+            <button
+              ref={hostTabRef}
+              id={hostTabId}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'host'}
+              tabIndex={activeTab === 'host' ? 0 : -1}
+              onClick={() => {
+                setInfoOpen(false);
+                setActiveTab('host');
+              }}
+              className={`relative inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition sm:px-3.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-500 ${
+                activeTab === 'host' && !infoOpen
+                  ? 'bg-zinc-800 text-zinc-100 shadow-sm after:absolute after:inset-x-2.5 after:bottom-0 after:border-b-2 after:border-emerald-400 sm:after:inset-x-3'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <Server className="h-3.5 w-3.5" />
+              <span>Host</span>
+            </button>
+          </div>
+
+          {/* Right actions */}
+          <div className="flex items-center gap-2">
+            {isInsecureHttp && webUrl ? (
+              <a
+                href={webUrl}
+                className="hidden items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-300 transition hover:bg-emerald-500/20 md:inline-flex"
+              >
+                <Lock className="h-3.5 w-3.5" />
+                <span>Open HTTPS</span>
+                <ArrowUpRight className="h-3 w-3" />
+              </a>
+            ) : !isInsecureHttp && typeof window !== 'undefined' && window.location.protocol === 'https:' ? (
+              <span className="hidden items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900/70 px-2.5 py-1 text-[11px] font-medium text-zinc-400 md:inline-flex">
+                <Lock className="h-3 w-3 text-emerald-400" />
+                HTTPS
+              </span>
+            ) : null}
+
+            <button
+              type="button"
+              onClick={() => setInfoOpen((prev) => !prev)}
+              aria-pressed={infoOpen}
+              className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition ${
+                infoOpen
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                  : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-100'
+              }`}
+            >
+              <Info className="h-3.5 w-3.5" />
+              <span>Info</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void loadStatus(false)}
+              disabled={refreshing}
+              aria-label="Refresh host status"
+              title="Refresh host status"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-400 transition hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-60"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main workspace */}
+      <main className="safe-px mx-auto max-w-5xl py-6 pb-[calc(env(safe-area-inset-bottom,0px)+2rem)] sm:px-6 sm:py-12">
+        {/* Global transient error / feedback banners */}
+        {(fetchError || banner) && (
+          <div className="mx-auto mb-6 max-w-4xl space-y-2.5">
+            {fetchError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2.5 rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs text-red-200"
+              >
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
+                <p>{fetchError}</p>
+              </div>
+            )}
+            {banner && (
+              <div
+                role={banner.tone === 'error' ? 'alert' : 'status'}
+                className={`flex items-start gap-2.5 rounded-xl border px-4 py-3 text-xs ${
+                  banner.tone === 'error'
+                    ? 'border-red-500/30 bg-red-500/10 text-red-200'
+                    : 'border-zinc-700/80 bg-zinc-900/90 text-zinc-200'
+                }`}
+              >
+                <AlertCircle
+                  className={`mt-0.5 h-4 w-4 shrink-0 ${
+                    banner.tone === 'error' ? 'text-red-400' : 'text-emerald-400'
+                  }`}
+                />
+                <p>{banner.text}</p>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Mobile HTTP -> HTTPS hint */}
+        {isInsecureHttp && webUrl && (
+          <div className="mx-auto mb-6 flex max-w-4xl items-center justify-between gap-3 rounded-xl border border-emerald-500/25 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-100 md:hidden">
+            <span>Switch to HTTPS for best streaming.</span>
+            <a
+              href={webUrl}
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1 font-semibold text-zinc-950"
+            >
+              Open
+              <ArrowUpRight className="h-3 w-3" />
+            </a>
+          </div>
+        )}
+
+        {/* ========================= INFO VIEW ========================= */}
+        {infoOpen ? (
+          <InfoView
+            statusData={statusData}
+            isStandalonePwa={isStandalonePwa}
+            canInstallPwa={Boolean(installPromptEvent)}
+            onInstallPwa={() => void handleInstallPwa()}
+            onClose={() => setInfoOpen(false)}
+          />
+        ) : (
+          <>
+            {/* ========================= REMOTE TAB ========================= */}
+            <div
+              role="tabpanel"
+              aria-labelledby={remoteTabId}
+              hidden={activeTab !== 'remote'}
+            >
+          <div className="mx-auto max-w-2xl">
+            {/* Hero host header */}
+            <div className="mb-8 text-center">
+              <div className="inline-flex items-center gap-2 rounded-full border border-zinc-800 bg-zinc-900/80 px-3 py-1 text-xs text-zinc-300">
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    loading
+                      ? 'animate-pulse bg-zinc-500'
+                      : hostOnline
+                        ? 'bg-emerald-400'
+                        : 'bg-red-400'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span className="font-medium text-zinc-100">
+                  {loading ? 'Connecting…' : hostOnline ? 'Online' : 'Offline'}
+                </span>
+                <span className="text-zinc-600">·</span>
+                <span>{sessionLabel}</span>
+                <span className="text-zinc-600">·</span>
+                <span className="font-mono text-[11px] text-zinc-400">{encoderBadge}</span>
+              </div>
+
+              <h1 className="mt-4 text-3xl font-semibold tracking-tight text-zinc-50 sm:text-4xl">
+                {hostName}
+              </h1>
+              <p className="mt-2 text-sm text-zinc-400">
+                Choose a streaming profile to connect immediately.
+              </p>
+            </div>
+
+            {/* Stream launch cards */}
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <button
+                type="button"
+                onClick={() => handleLaunchStream('desktop')}
+                className="group relative flex h-full flex-col justify-between rounded-2xl border border-emerald-500/35 bg-gradient-to-b from-emerald-500/12 to-zinc-900/90 p-6 text-left shadow-lg transition duration-200 hover:-translate-y-0.5 hover:border-emerald-400/60 hover:from-emerald-500/18 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400"
+              >
+                <div className="flex w-full items-center justify-between">
+                  <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/15 text-emerald-300">
+                    <Laptop className="h-5 w-5" />
+                  </div>
+                  <span className="rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+                    Default
+                  </span>
+                </div>
+
+                <div className="mt-6">
+                  <h2 className="text-lg font-semibold tracking-tight text-zinc-50">
+                    Desktop
+                  </h2>
+                  <p className="mt-1 text-xs leading-relaxed text-zinc-400">
+                    {desktopProfile.description}
+                  </p>
+                </div>
+
+                <div className="mt-6 flex items-center justify-between border-t border-zinc-800/80 pt-4">
+                  <span className="font-mono text-xs tabular-nums text-zinc-300">
+                    {desktopProfile.fps} FPS · {desktopProfile.bitrate_mbps} Mbps
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-300 transition group-hover:translate-x-0.5">
+                    Connect
+                    <ArrowUpRight className="h-3.5 w-3.5" />
+                  </span>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleLaunchStream('gaming')}
+                className="group relative flex h-full flex-col justify-between rounded-2xl border border-zinc-800 bg-zinc-900/80 p-6 text-left shadow-lg transition duration-200 hover:-translate-y-0.5 hover:border-zinc-600 hover:bg-zinc-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-zinc-300"
+              >
+                <div className="flex w-full items-center justify-between">
+                  <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-zinc-700/80 bg-zinc-800/90 text-zinc-200">
+                    <Gamepad2 className="h-5 w-5" />
+                  </div>
+                  <span className="rounded-full border border-zinc-700 bg-zinc-800/70 px-2.5 py-0.5 text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+                    Low latency
+                  </span>
+                </div>
+
+                <div className="mt-6">
+                  <h2 className="text-lg font-semibold tracking-tight text-zinc-50">
+                    Gaming
+                  </h2>
+                  <p className="mt-1 text-xs leading-relaxed text-zinc-400">
+                    {gamingProfile.description}
+                  </p>
+                </div>
+
+                <div className="mt-6 flex items-center justify-between border-t border-zinc-800/80 pt-4">
+                  <span className="font-mono text-xs tabular-nums text-zinc-300">
+                    {gamingProfile.fps} FPS+ · {gamingProfile.bitrate_mbps} Mbps
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-xs font-semibold text-zinc-200 transition group-hover:translate-x-0.5">
+                    Connect
+                    <ArrowUpRight className="h-3.5 w-3.5" />
+                  </span>
+                </div>
+              </button>
+            </div>
+
+            {/* Subtle remote actions bar */}
+            <div className="mt-6 grid grid-cols-3 gap-1 rounded-2xl border border-zinc-800/80 bg-zinc-900/50 p-2 sm:flex sm:items-center sm:justify-between sm:gap-2 sm:px-4 sm:py-3">
+              <button
+                type="button"
+                onClick={() => void handleSwitchSession()}
+                disabled={actionBusy !== null}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-50 sm:px-2.5 sm:py-1.5"
+              >
+                {actionBusy === 'session' ? (
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                )}
+                <span className="truncate">{switchTargetLabel}</span>
+              </button>
+
+              <div className="contents sm:flex sm:items-center sm:gap-1">
+                <button
+                  type="button"
+                  onClick={() => setPendingPowerAction('suspend')}
+                  disabled={actionBusy !== null}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-50 sm:px-2.5 sm:py-1.5"
+                >
+                  {actionBusy === 'suspend' ? (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                  ) : (
+                    <Moon className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                  )}
+                  <span>Sleep</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setPendingPowerAction('reboot')}
+                  disabled={actionBusy !== null}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-xs font-medium text-red-300 transition hover:bg-red-500/10 hover:text-red-200 disabled:opacity-50 sm:px-2.5 sm:py-1.5"
+                >
+                  {actionBusy === 'reboot' ? (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                  ) : (
+                    <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                  <span>Reboot</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* ========================= HOST TAB ========================= */}
+        <div
+          role="tabpanel"
+          aria-labelledby={hostTabId}
+          hidden={activeTab !== 'host'}
+        >
+          <div className="mx-auto max-w-4xl">
+            <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
+              <div>
+                <h1 className="text-2xl font-semibold tracking-tight text-zinc-50">
+                  {hostName}
+                </h1>
+                <p className="mt-1 text-sm text-zinc-400">
+                  Share access with your other devices and manage host readiness.
+                </p>
+              </div>
+
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium ${
+                  loading
+                    ? 'border-zinc-700 bg-zinc-900 text-zinc-400'
+                    : hostOnline
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                      : 'border-red-500/30 bg-red-500/10 text-red-300'
+                }`}
+              >
+                {loading ? (
+                  'Checking…'
+                ) : hostOnline ? (
+                  <>
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true" />
+                    Online
+                  </>
+                ) : (
+                  <>
+                    <WifiOff className="h-3.5 w-3.5" />
+                    Offline
+                  </>
+                )}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 gap-5 md:grid-cols-12">
+              {/* Left column: Share Access / QR Code */}
+              <section className="flex flex-col rounded-2xl border border-zinc-800 bg-zinc-900/75 p-6 shadow-xl md:col-span-5">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-semibold text-zinc-100">Share Access</h2>
+                    <p className="mt-0.5 text-xs text-zinc-400">
+                      Scan from a phone, tablet, or laptop.
+                    </p>
+                  </div>
+                  <Smartphone className="h-4 w-4 text-zinc-500" />
+                </div>
+
+                <div className="mt-6 flex flex-1 flex-col items-center justify-center">
+                  {webUrl ? (
+                    <>
+                      <div className="rounded-2xl bg-white p-3.5 shadow-md ring-1 ring-white/10">
+                        <QRCodeSVG
+                          value={webUrl}
+                          size={168}
+                          level="M"
+                          bgColor="#ffffff"
+                          fgColor="#09090b"
+                        />
+                      </div>
+
+                      <div className="mt-5 flex w-full items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-950/90 px-3 py-2">
+                        <code className="min-w-0 flex-1 truncate font-mono text-xs text-emerald-300">
+                          {webUrl}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyText(webUrl, 'url')}
+                          aria-label="Copy link"
+                          title="Copy link"
+                          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-300 transition hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-100"
+                        >
+                          {copiedUrl ? (
+                            <Check className="h-3.5 w-3.5 text-emerald-400" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </div>
+
+                      <div className="mt-3 flex w-full gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyText(webUrl, 'url')}
+                          className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-800 px-3 py-2 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700"
+                        >
+                          {copiedUrl ? (
+                            <>
+                              <Check className="h-3.5 w-3.5 text-emerald-400" />
+                              Copied
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3.5 w-3.5" />
+                              Copy Link
+                            </>
+                          )}
+                        </button>
+                        <a
+                          href={webUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-zinc-100 px-3 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-zinc-200"
+                        >
+                          Open
+                          <ArrowUpRight className="h-3.5 w-3.5" />
+                        </a>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="flex w-full flex-col items-center gap-2 rounded-2xl border border-dashed border-zinc-700 bg-zinc-950/60 p-6 text-center text-xs text-zinc-400">
+                      <Lock className="h-5 w-5 text-zinc-500" />
+                      <p>Tailscale HTTPS address not detected yet.</p>
+                    </div>
+                  )}
+                </div>
+
+                <ol className="mt-5 space-y-2 border-t border-zinc-800/80 pt-4 text-xs text-zinc-400">
+                  <li className="flex items-start gap-2">
+                    <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-zinc-800 text-[10px] font-semibold text-zinc-200">
+                      1
+                    </span>
+                    <span>
+                      Enable <span className="text-zinc-200">Tailscale</span> on your remote device.
+                    </span>
+                  </li>
+                  <li className="flex items-start gap-2">
+                    <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-zinc-800 text-[10px] font-semibold text-zinc-200">
+                      2
+                    </span>
+                    <span>Scan the QR code to open in your browser.</span>
+                  </li>
+                </ol>
+              </section>
+
+              {/* Right column: System Status + Controls */}
+              <div className="flex flex-col gap-5 md:col-span-7">
+                {/* System telemetry card */}
+                <section className="rounded-2xl border border-zinc-800 bg-zinc-900/75 p-6 shadow-xl">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-sm font-semibold text-zinc-100">System Status</h2>
+                      <p className="mt-0.5 text-xs text-zinc-400">
+                        Live host configuration and screen-sharing readiness.
+                      </p>
+                    </div>
+                    <Cpu className="h-4 w-4 text-zinc-500" />
+                  </div>
+
+                  <dl className="mt-5 divide-y divide-zinc-800/80 text-xs">
+                    <div className="flex items-center justify-between gap-4 py-3 first:pt-0">
+                      <dt className="shrink-0 whitespace-nowrap text-zinc-400">Tailscale</dt>
+                      <dd className="flex min-w-0 items-center gap-1.5">
+                        <span className="truncate font-mono text-[11px] text-zinc-200 sm:text-xs">
+                          {tsHostname ?? 'Not configured'}
+                        </span>
+                        {tsHostname && (
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyText(tsHostname, 'host')}
+                            aria-label="Copy Tailscale hostname"
+                            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-zinc-500 transition hover:bg-zinc-800 hover:text-zinc-200"
+                          >
+                            {copiedHost ? (
+                              <Check className="h-3 w-3 text-emerald-400" />
+                            ) : (
+                              <Copy className="h-3 w-3" />
+                            )}
+                          </button>
+                        )}
+                      </dd>
+                    </div>
+
+                    <div className="flex items-start justify-between gap-4 py-3 sm:items-center">
+                      <dt className="shrink-0 whitespace-nowrap text-zinc-400">Graphics</dt>
+                      <dd className="flex min-w-0 flex-wrap items-center justify-end gap-2 text-right">
+                        {gpu?.name && (
+                          <span className="text-[11px] leading-snug text-zinc-300 sm:text-xs">
+                            {gpu.name}
+                          </span>
+                        )}
+                        <span className="shrink-0 rounded-md border border-zinc-700 bg-zinc-800/80 px-2 py-0.5 font-mono text-[11px] font-medium text-zinc-200">
+                          {encoderBadge}
+                        </span>
+                      </dd>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-4 py-3">
+                      <dt className="text-zinc-400">Active Session</dt>
+                      <dd className="inline-flex items-center gap-1.5 text-zinc-200">
+                        {statusData?.active_session === 'gamemode' ? (
+                          <Gamepad2 className="h-3.5 w-3.5 text-emerald-400" />
+                        ) : (
+                          <Monitor className="h-3.5 w-3.5 text-zinc-400" />
+                        )}
+                        <span>{sessionLabel}</span>
+                      </dd>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-4 py-3 last:pb-0">
+                      <dt className="text-zinc-400">Screen Sharing</dt>
+                      <dd>
+                        {portalReady ? (
+                          <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
+                            <ShieldCheck className="h-3.5 w-3.5" />
+                            Ready
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => void handleAuthorizePortal()}
+                            disabled={actionBusy !== null}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-300 ring-1 ring-amber-500/30 transition hover:bg-amber-500/25 disabled:opacity-50"
+                          >
+                            {actionBusy === 'portal' ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <ShieldCheck className="h-3 w-3" />
+                            )}
+                            Approve Access
+                          </button>
+                        )}
+                      </dd>
+                    </div>
+                  </dl>
+                </section>
+
+                {/* Host Controls card */}
+                <section className="rounded-2xl border border-zinc-800 bg-zinc-900/75 p-6 shadow-xl">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-sm font-semibold text-zinc-100">Host Controls</h2>
+                      <p className="mt-0.5 text-xs text-zinc-400">
+                        Manage session mode and power state on {hostName}.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="mt-5 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                    <button
+                      type="button"
+                      onClick={() => void handleSwitchSession()}
+                      disabled={actionBusy !== null}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-800/80 px-3 py-2.5 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700 disabled:opacity-50"
+                    >
+                      {actionBusy === 'session' ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="h-3.5 w-3.5" />
+                      )}
+                      <span>{switchTargetLabel}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setPendingPowerAction('suspend')}
+                      disabled={actionBusy !== null}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-950/70 px-3 py-2.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-700 hover:bg-zinc-800 disabled:opacity-50"
+                    >
+                      {actionBusy === 'suspend' ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Moon className="h-3.5 w-3.5" />
+                      )}
+                      <span>Sleep</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setPendingPowerAction('reboot')}
+                      disabled={actionBusy !== null}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-red-500/25 bg-red-500/10 px-3 py-2.5 text-xs font-medium text-red-300 transition hover:border-red-500/40 hover:bg-red-500/20 disabled:opacity-50"
+                    >
+                      {actionBusy === 'reboot' ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <RotateCcw className="h-3.5 w-3.5" />
+                      )}
+                      <span>Reboot</span>
+                    </button>
+                  </div>
+                </section>
+              </div>
+            </div>
+          </div>
+        </div>
+          </>
+        )}
+      </main>
+
+      {/* Native confirmation dialog for Sleep / Reboot */}
+      <dialog
+        ref={powerDialogRef}
+        aria-labelledby={powerTitleId}
+        onClose={() => setPendingPowerAction(null)}
+        className="m-auto w-[min(92vw,24rem)] rounded-2xl border border-zinc-800 bg-zinc-900 p-6 text-zinc-100 shadow-2xl"
+      >
+        <h1 id={powerTitleId} className="text-base font-semibold text-zinc-100">
+          {pendingPowerAction === 'reboot' ? 'Reboot host?' : 'Put host to sleep?'}
+        </h1>
+        <p className="mt-2 text-xs leading-relaxed text-zinc-400">
+          {pendingPowerAction === 'reboot'
+            ? `This will restart ${hostName} and temporarily disconnect any active remote session.`
+            : `This will suspend ${hostName}. Wake-on-LAN or physical input is required to resume.`}
+        </p>
+        <div className="mt-5 flex justify-end gap-2">
+          <button
+            type="button"
+            autoFocus
+            onClick={() => powerDialogRef.current?.close()}
+            className="rounded-xl border border-zinc-700 bg-zinc-800 px-3.5 py-2 text-xs font-medium text-zinc-200 transition hover:bg-zinc-700"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleConfirmPowerAction()}
+            className={`rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
+              pendingPowerAction === 'reboot'
+                ? 'bg-red-500 text-zinc-950 hover:bg-red-400'
+                : 'bg-zinc-100 text-zinc-950 hover:bg-zinc-200'
+            }`}
+          >
+            {pendingPowerAction === 'reboot' ? 'Reboot' : 'Sleep'}
+          </button>
+        </div>
+      </dialog>
+    </div>
+  );
+}

@@ -1,0 +1,13 @@
+[Unit]
+Description=Bazzite Remote System Tray Indicator
+After=graphical-session.target bazzite-remote-api.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/bazzite-remote/venv/bin/python %h/.local/share/bazzite-remote/control-plane/tray.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

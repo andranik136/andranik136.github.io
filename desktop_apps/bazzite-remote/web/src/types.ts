@@ -1,0 +1,105 @@
+export type StreamProfileId = 'desktop' | 'gaming';
+export type SessionMode = 'desktop' | 'gamemode' | 'unknown';
+export type SessionTarget = 'plasma' | 'gamescope';
+export type PowerAction = 'suspend' | 'reboot';
+export type EncoderType = 'nvenc' | 'vaapi' | 'x264' | 'unknown';
+export type PortalState = 'idle' | 'prompting' | 'ready' | 'error';
+
+export interface GpuInfo {
+  encoder: EncoderType;
+  name: string | null;
+  vendor: string | null;
+}
+
+export interface PortalInfo {
+  state: PortalState;
+  has_restore_token: boolean;
+  width: number | null;
+  height: number | null;
+  detail: string | null;
+}
+
+export interface TailscaleInfo {
+  hostname: string | null;
+  ipv4: string | null;
+  web_url: string | null;
+}
+
+export interface StreamProfile {
+  id: StreamProfileId;
+  label: string;
+  fps: number;
+  bitrate_kbps: number;
+  bitrate_mbps: number;
+  is_default: boolean;
+  description: string;
+}
+
+export interface StatusResponse {
+  hostname: string;
+  online: boolean;
+  gpu: GpuInfo;
+  portal: PortalInfo;
+  active_session: SessionMode;
+  tailscale: TailscaleInfo;
+  default_profile: 'desktop';
+  profiles: StreamProfile[];
+  timestamp: string;
+}
+
+export interface SetupStateResponse {
+  tailscale_connected: boolean;
+  tailscale_https_ready: boolean;
+  tailscale_dns: string | null;
+  portal_ready: boolean;
+  needs_onboarding: boolean;
+}
+
+export interface SetupTailscaleResponse {
+  auth_url: string | null;
+  connected: boolean;
+  tailscale_https_ready: boolean;
+  tailscale_dns: string | null;
+  needs_operator: boolean;
+  message: string;
+}
+
+export interface SetupTailscaleOperatorResponse {
+  ok: boolean;
+  operator: string;
+  message: string;
+}
+
+export interface PortalAuthorizeResponse {
+  ok: boolean;
+  state: PortalState;
+  width: number | null;
+  height: number | null;
+  has_restore_token: boolean;
+  message: string;
+}
+
+export interface SessionSwitchRequest {
+  target: SessionTarget;
+}
+
+export interface SessionSwitchResponse {
+  ok: boolean;
+  target: SessionTarget;
+  active_session: SessionMode;
+  message: string;
+}
+
+export interface PowerRequest {
+  action: PowerAction;
+}
+
+export interface PowerResponse {
+  ok: boolean;
+  action: PowerAction;
+  message: string;
+}
+
+export interface ApiErrorPayload {
+  detail?: string | Array<{ msg?: string }>;
+}

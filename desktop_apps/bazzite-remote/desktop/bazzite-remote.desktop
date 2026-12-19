@@ -1,0 +1,22 @@
+[Desktop Entry]
+Type=Application
+Name=Remote Desktop
+GenericName=Remote Desktop
+Comment=Low-latency remote desktop over Tailscale HTTPS
+Exec=@EXEC_PATH@
+Icon=bazzite-remote
+Terminal=false
+Categories=Network;RemoteAccess;Utility;
+Keywords=remote;desktop;stream;tailscale;bazzite;webrtc;
+StartupNotify=false
+Actions=CopyUrl;RestartService;
+
+[Desktop Action CopyUrl]
+Name=Copy Remote URL
+Exec=@EXEC_PATH@ --copy-url
+Icon=edit-copy
+
+[Desktop Action RestartService]
+Name=Restart Service
+Exec=@EXEC_PATH@ --restart
+Icon=view-refresh

@@ -1,0 +1,480 @@
+openapi: 3.1.0
+info:
+  title: Bazzite Remote Control Plane API
+  version: 2.0.0
+  description: |
+    Self-contained control plane API for Bazzite Remote (KDE Wayland over
+    Tailscale HTTPS) using native XDG Desktop Portals (`RemoteDesktop` +
+    `ScreenCast`), PipeWire, and GStreamer hardware-encoded WebRTC (`webrtcbin`).
+
+    WebRTC signaling, live profile updates, clipboard sync, and input fallback
+    use WebSocket `wss://{hostname}/api/v1/stream/ws?profile=desktop|gaming`.
+servers:
+  - url: https://{hostname}
+    description: Tailscale MagicDNS HTTPS origin configured via `tailscale serve`
+    variables:
+      hostname:
+        default: host.tailnet.ts.net
+        description: Tailscale MagicDNS hostname of the Bazzite host
+tags:
+  - name: Status
+    description: Host health, GPU encoder, KDE portal state, active session, and stream profiles
+  - name: Setup
+    description: First-launch onboarding for Tailscale HTTPS
+  - name: Portal
+    description: One-time KDE Wayland ScreenCast and RemoteDesktop authorization
+  - name: Session
+    description: Switch between KDE Plasma desktop and Gamescope Game Mode
+  - name: Power
+    description: Remote host suspend and reboot actions
+
+paths:
+  /api/v1/status:
+    get:
+      operationId: getStatus
+      tags: [Status]
+      summary: Get host, GPU encoder, KDE portal, session, and stream profile status
+      responses:
+        "200":
+          description: Current host status and stream profiles
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusResponse"
+
+  /api/v1/setup/state:
+    get:
+      operationId: getSetupState
+      tags: [Setup]
+      summary: Get first-launch onboarding checklist state
+      responses:
+        "200":
+          description: Current onboarding checklist state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SetupStateResponse"
+
+  /api/v1/setup/tailscale:
+    post:
+      operationId: setupTailscale
+      tags: [Setup]
+      summary: Start Tailscale login flow and bind HTTPS route once connected
+      responses:
+        "200":
+          description: Tailscale login/Serve enable URL or completed HTTPS binding status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SetupTailscaleResponse"
+        "500":
+          description: Failed to configure Tailscale routes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "501":
+          description: Tailscale CLI not available
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/setup/tailscale/operator:
+    post:
+      operationId: grantTailscaleOperator
+      tags: [Setup]
+      summary: Grant Tailscale operator permission via native Polkit prompt
+      responses:
+        "200":
+          description: Operator permission granted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SetupTailscaleOperatorResponse"
+        "403":
+          description: Authorization cancelled or denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Failed to grant Tailscale operator permission
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "501":
+          description: pkexec or tailscale CLI not available
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "504":
+          description: Timed out waiting for desktop authorization prompt
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/portal/authorize:
+    post:
+      operationId: authorizePortal
+      tags: [Portal]
+      summary: Authorize KDE Wayland ScreenCast and RemoteDesktop portal once
+      responses:
+        "200":
+          description: KDE portal session ready
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PortalAuthorizeResponse"
+        "500":
+          description: KDE portal authorization failed or cancelled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/session/switch:
+    post:
+      operationId: switchSession
+      tags: [Session]
+      summary: Switch active session between KDE Plasma and Gamescope
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SessionSwitchRequest"
+      responses:
+        "200":
+          description: Session switch requested
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionSwitchResponse"
+        "422":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HTTPValidationError"
+        "500":
+          description: Session switch command failed or timed out
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "501":
+          description: steamos-session-select is not available on this host
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/power:
+    post:
+      operationId: triggerPowerAction
+      tags: [Power]
+      summary: Suspend or reboot the Bazzite host
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PowerRequest"
+      responses:
+        "202":
+          description: Power action initiated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PowerResponse"
+        "422":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HTTPValidationError"
+        "500":
+          description: Power command failed or timed out
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "501":
+          description: systemctl is not available on this host
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+components:
+  schemas:
+    GpuInfo:
+      type: object
+      required:
+        - encoder
+      properties:
+        encoder:
+          type: string
+          enum: [nvenc, vaapi, x264, unknown]
+        name:
+          type: [string, "null"]
+        vendor:
+          type: [string, "null"]
+
+    PortalInfo:
+      type: object
+      required:
+        - state
+        - has_restore_token
+      properties:
+        state:
+          type: string
+          enum: [idle, prompting, ready, error]
+        has_restore_token:
+          type: boolean
+        width:
+          type: [integer, "null"]
+        height:
+          type: [integer, "null"]
+        detail:
+          type: [string, "null"]
+
+    TailscaleInfo:
+      type: object
+      properties:
+        hostname:
+          type: [string, "null"]
+        ipv4:
+          type: [string, "null"]
+        web_url:
+          type: [string, "null"]
+
+    StreamProfile:
+      type: object
+      required:
+        - id
+        - label
+        - fps
+        - bitrate_kbps
+        - bitrate_mbps
+        - is_default
+        - description
+      properties:
+        id:
+          type: string
+          enum: [desktop, gaming]
+        label:
+          type: string
+        fps:
+          type: integer
+        bitrate_kbps:
+          type: integer
+        bitrate_mbps:
+          type: integer
+        is_default:
+          type: boolean
+        description:
+          type: string
+
+    StatusResponse:
+      type: object
+      required:
+        - hostname
+        - online
+        - gpu
+        - portal
+        - active_session
+        - tailscale
+        - default_profile
+        - profiles
+        - timestamp
+      properties:
+        hostname:
+          type: string
+        online:
+          type: boolean
+        gpu:
+          $ref: "#/components/schemas/GpuInfo"
+        portal:
+          $ref: "#/components/schemas/PortalInfo"
+        active_session:
+          type: string
+          enum: [desktop, gamemode, unknown]
+        tailscale:
+          $ref: "#/components/schemas/TailscaleInfo"
+        default_profile:
+          type: string
+          const: desktop
+        profiles:
+          type: array
+          items:
+            $ref: "#/components/schemas/StreamProfile"
+        timestamp:
+          type: string
+          format: date-time
+
+    SetupStateResponse:
+      type: object
+      required:
+        - tailscale_connected
+        - tailscale_https_ready
+        - portal_ready
+        - needs_onboarding
+      properties:
+        tailscale_connected:
+          type: boolean
+        tailscale_https_ready:
+          type: boolean
+        tailscale_dns:
+          type: [string, "null"]
+        portal_ready:
+          type: boolean
+        needs_onboarding:
+          type: boolean
+
+    SetupTailscaleResponse:
+      type: object
+      required:
+        - connected
+        - tailscale_https_ready
+        - message
+      properties:
+        auth_url:
+          type: [string, "null"]
+        connected:
+          type: boolean
+        tailscale_https_ready:
+          type: boolean
+        tailscale_dns:
+          type: [string, "null"]
+        needs_operator:
+          type: boolean
+          default: false
+        message:
+          type: string
+
+    SetupTailscaleOperatorResponse:
+      type: object
+      required:
+        - ok
+        - operator
+        - message
+      properties:
+        ok:
+          type: boolean
+        operator:
+          type: string
+        message:
+          type: string
+
+    PortalAuthorizeResponse:
+      type: object
+      required:
+        - ok
+        - state
+        - has_restore_token
+        - message
+      properties:
+        ok:
+          type: boolean
+        state:
+          type: string
+          enum: [idle, prompting, ready, error]
+        width:
+          type: [integer, "null"]
+        height:
+          type: [integer, "null"]
+        has_restore_token:
+          type: boolean
+        message:
+          type: string
+
+    SessionSwitchRequest:
+      type: object
+      required:
+        - target
+      properties:
+        target:
+          type: string
+          enum: [plasma, gamescope]
+
+    SessionSwitchResponse:
+      type: object
+      required:
+        - ok
+        - target
+        - active_session
+        - message
+      properties:
+        ok:
+          type: boolean
+        target:
+          type: string
+          enum: [plasma, gamescope]
+        active_session:
+          type: string
+          enum: [desktop, gamemode, unknown]
+        message:
+          type: string
+
+    PowerRequest:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum: [suspend, reboot]
+
+    PowerResponse:
+      type: object
+      required:
+        - ok
+        - action
+        - message
+      properties:
+        ok:
+          type: boolean
+        action:
+          type: string
+          enum: [suspend, reboot]
+        message:
+          type: string
+
+    ErrorResponse:
+      type: object
+      required:
+        - detail
+      properties:
+        detail:
+          type: string
+
+    ValidationError:
+      type: object
+      required:
+        - loc
+        - msg
+        - type
+      properties:
+        loc:
+          type: array
+          items:
+            oneOf:
+              - type: string
+              - type: integer
+        msg:
+          type: string
+        type:
+          type: string
+
+    HTTPValidationError:
+      type: object
+      properties:
+        detail:
+          type: array
+          items:
+            $ref: "#/components/schemas/ValidationError"
