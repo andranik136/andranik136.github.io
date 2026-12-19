@@ -320,11 +320,17 @@ components:
     SetupStateResponse:
       type: object
       required:
+        - tailscale_installed
+        - tailscale_daemon_active
         - tailscale_connected
         - tailscale_https_ready
         - portal_ready
         - needs_onboarding
       properties:
+        tailscale_installed:
+          type: boolean
+        tailscale_daemon_active:
+          type: boolean
         tailscale_connected:
           type: boolean
         tailscale_https_ready:

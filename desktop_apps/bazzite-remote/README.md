@@ -1,25 +1,47 @@
 # Remote Desktop (Bazzite / KDE Wayland)
 
-Zero-dependency, user-space remote desktop and iOS-ready Progressive Web App (PWA) for **Bazzite Linux (KDE Wayland)** over **Tailscale HTTPS**.
+Stream and control your **Bazzite Linux (KDE Wayland)** desktop from your phone, tablet, or laptop over **Tailscale HTTPS** — no `rpm-ostree` layering, no Sunshine, no Podman, and no Node.js required.
 
-- **Zero OS layering:** No `rpm-ostree` / `dnf` changes, no Sunshine, and no Podman bridge required.
-- **Native Wayland capture:** Uses **XDG Desktop Portal** (`RemoteDesktop` + `ScreenCast`) and **PipeWire** for screen capture and input injection, streamed over **WebRTC H.264** (`aiortc`).
-- **Two streaming profiles:** Defaults to **Desktop** (`30 FPS`, `6 Mbps`) for crisp text and low battery/bandwidth draw, with a 1-click toggle to **Gaming** (`60 FPS+`, `25 Mbps`).
-- **Mobile-first trackpad controls:** Defaults to Trackpad mode on touch screens with velocity-based cursor acceleration, a live sensitivity slider (`0.5×`–`3.5×`), and a dedicated remote keyboard button right next to the FPS pill.
-- **Desktop integration:** Installs a KDE Application Launcher entry, Desktop shortcut, and native system tray icon (`bazzite-remote-tray.service`) with quick shortcuts.
-- **Interactive architecture guide:** Click **Info** in the top bar to inspect the end-to-end streaming pipeline, protocol handshake, profile charts, and gesture reference.
-- **API contract:** Versioned `/api/v1/*` schema documented in [`openapi.yaml`](openapi.yaml).
+---
 
-## Prerequisites
+## Option 1: AppImage Install (Recommended — Easiest)
 
-- **Host OS:** Bazzite Linux (Fedora Atomic, KDE Plasma Wayland)
-- **Networking:** [Tailscale](https://tailscale.com/) (preinstalled on Bazzite or enable via `ujust setup-tailscale`)
-- **System stack (preinstalled on Bazzite):** Python 3, GStreamer 1.0 + PipeWire plugins, and `systemd --user`
-- **Frontend build tool:** `npm` (or rootless `podman` — `bootstrap.sh` automatically falls back to `docker.io/library/node:22-alpine` if `npm` isn't installed)
+No terminal commands needed. Everything is bundled in a single file (`RemoteDesktop-x86_64.AppImage`).
 
-## Installation
+1. **Download** `RemoteDesktop-x86_64.AppImage`.
+2. **Make it runnable** (pick either way):
+   - **Using AppImage Installer (easiest on Bazzite):** Drag and drop `RemoteDesktop-x86_64.AppImage` into AppImage Installer, click **Install**, then launch **Remote Desktop** from your KDE Application Launcher.
+   - **Directly in Dolphin:** Right-click `RemoteDesktop-x86_64.AppImage` → **Properties** → **Permissions** → check **Is executable** → click **OK** → double-click the file.
+     *(Or in a terminal: `chmod +x RemoteDesktop-x86_64.AppImage && ./RemoteDesktop-x86_64.AppImage`)*
+3. **Click _Install & Launch_** in the Remote Desktop setup window.
+   - Installs everything in your home folder (`~/.local/share/bazzite-remote/`).
+   - Adds a **Remote Desktop** icon to your KDE menu, Desktop, and system tray.
+   - Opens the setup wizard automatically in your browser.
 
-Extract the archive and run the idempotent installer:
+---
+
+## First-Time Setup in Your Browser (2 Clicks)
+
+After installing, your browser opens to `http://127.0.0.1:8787`:
+
+1. **Tailscale (for remote access outside your house):**
+   - If Tailscale isn't installed on Bazzite yet, run `ujust setup-tailscale` once in a terminal.
+   - Click **Connect Tailscale** in the setup wizard (and **Grant Permission** when prompted) so your PC gets a private `https://<your-pc>.<your-tailnet>.ts.net/` URL.
+2. **Screen Sharing Permission (one-time KDE popup):**
+   - Click **Approve Screen Sharing**, then click **Share / Allow** on the KDE Wayland dialog.
+   - Your permission token is saved securely in `~/.config/bazzite-remote/portal.json` (`chmod 600`) so future sessions connect silently.
+3. **Open on Your Phone, Tablet, or Laptop:**
+   - Install and sign in to **Tailscale** on the other device using the same account.
+   - On your PC's **Host** tab, scan the **QR code** with your phone camera.
+   - Tap **Desktop** to start streaming immediately.
+
+> **iPhone App Tip:** Open your Tailscale URL in **Safari** → tap **Share** → **Add to Home Screen**. Remote Desktop launches fullscreen with safe-area padding around the status bar, Dynamic Island, and home bar.
+
+---
+
+## Option 2: ZIP / Terminal Install (Advanced)
+
+If you prefer the source archive (`remote-desktop.zip`), it already includes the pre-built web UI so you don't need Node.js or Podman:
 
 ```bash
 unzip remote-desktop.zip
@@ -27,63 +49,65 @@ cd remote-desktop
 ./bootstrap.sh
 ```
 
-What `./bootstrap.sh` does (all in user space):
+`bootstrap.sh` is safe to re-run and preserves your existing `api.env` secret and saved screen-sharing permission token.
 
-1. Verifies Tailscale, GStreamer, Python 3, `systemd`, and `loginctl`.
-2. Detects the best available H.264 encoder (`nvenc`, `vaapi`, or `x264`).
-3. Creates a Python virtual environment (`--system-site-packages`) at `~/.local/share/bazzite-remote/venv` and installs `control-plane/requirements.txt`.
-4. Builds the React/Vite PWA in `web/` (using host `npm` or a rootless `node:22-alpine` container) and deploys it to `~/.local/share/bazzite-remote/web/dist`.
-5. Writes `~/.config/bazzite-remote/api.env` (`chmod 600`) with a generated API secret and detected settings.
-6. Enables `systemd` user lingering, installs and starts `bazzite-remote-api.service` on `127.0.0.1:8787`.
-7. Configures a single **Tailscale Serve** HTTPS route (`/` → `http://127.0.0.1:8787`) — prompts once for `sudo tailscale set --operator=$USER` if needed.
-8. Runs `./install-desktop.sh` to install the icon, launcher helper (`~/.local/bin/bazzite-remote`), KDE Application Launcher entry, Desktop shortcut, and `bazzite-remote-tray.service`.
+---
 
-Re-running `./bootstrap.sh` is safe and updates existing files without overwriting your `api.env` secret or saved portal permission token.
+## Controls & Trackpad Gestures
 
-## First-Launch Setup
-
-1. Open **Remote Desktop** from the KDE Application Launcher or Desktop icon (or visit `http://127.0.0.1:8787`).
-2. If Tailscale isn't connected yet, complete the guided setup wizard to sign in and grant operator permission.
-3. Approve the one-time **KDE XDG Desktop Portal** screen sharing and remote input dialog. Your restore token is saved to `~/.config/bazzite-remote/portal.json` (`chmod 600`) so future sessions reconnect silently.
-4. On the **Host** tab, scan the QR code from your phone, tablet, or laptop (signed into the same Tailscale tailnet) to open `https://<host>.<tailnet>.ts.net/`.
-
-## iOS Home Screen PWA & Trackpad Controls
-
-### Install as an iPhone App
-1. Open `https://<host>.<tailnet>.ts.net/` in **Safari**.
-2. Tap **Share** → **Add to Home Screen**.
-3. Launch **Remote Desktop** from your Home Screen for fullscreen standalone mode with safe-area padding around the status bar, Dynamic Island, and home indicator.
-
-### Trackpad Gestures & Keyboard
 | Action | Gesture / Control |
 | --- | --- |
-| Move cursor | 1-finger drag (with optional velocity acceleration) |
+| Move cursor | 1-finger drag (with velocity-based cursor acceleration) |
 | Left-click | 1-finger tap |
 | Click and drag | Tap, then tap-and-drag |
 | Scroll | 2-finger drag |
 | Right-click | 2-finger tap |
-| Cursor speed & acceleration | Expand top pill → **Sliders** icon (`0.5×`–`3.5×`, `On`/`Off`, saved in browser) |
+| Cursor speed & acceleration | Tap top pill → **Sliders** icon (`0.5×`–`3.5×`, `On`/`Off`, saved automatically) |
 | Remote keyboard | Tap the **Keyboard** button next to the FPS pill |
-| Direct touch mode | Expand top pill → **Trackpad / Direct** toggle |
+| Switch to Direct Touch | Tap top pill → **Trackpad / Direct** toggle |
+| Switch 30 FPS ↔ 60 FPS+ | Tap the **30 FPS / 60 FPS+** button in the top pill |
 
-## Service Management & Troubleshooting
+---
+
+## AppImage Options & Management
+
+You can also run the AppImage from a terminal with flags:
 
 ```bash
-# Check service status
+./RemoteDesktop-x86_64.AppImage --setup       # Open the installer / management GUI
+./RemoteDesktop-x86_64.AppImage --install     # Install or update directly in terminal
+./RemoteDesktop-x86_64.AppImage --open        # Start services and open the dashboard
+./RemoteDesktop-x86_64.AppImage --status      # Check service status & Tailscale URL
+./RemoteDesktop-x86_64.AppImage --uninstall   # Cleanly remove all user-space files & services
+```
+
+Or use standard `systemd --user` commands:
+
+```bash
 systemctl --user status bazzite-remote-api.service bazzite-remote-tray.service
-
-# View recent logs
 journalctl --user -u bazzite-remote-api.service -n 50
-journalctl --user -u bazzite-remote-tray.service -n 50
-
-# Restart services
-systemctl --user restart bazzite-remote-api.service bazzite-remote-tray.service
-
-# Verify Tailscale HTTPS route
 tailscale serve status
 ```
 
-## Uninstall
+---
+
+## Troubleshooting on a Fresh PC
+
+- **Double-clicking the AppImage opens a text editor or asks what to run:**
+  Make sure **Is executable** is checked (Right-click → **Properties** → **Permissions**), or drop it into **AppImage Installer**.
+- **"Python 'venv' module is missing" (Ubuntu/Debian):**
+  Bazzite ships `venv` built in. On Debian/Ubuntu, run `sudo apt install python3-venv` and retry.
+- **No screen sharing / black video:**
+  Open the **Host** tab and click **Approve Screen Sharing** again to re-grant the KDE Wayland XDG Desktop Portal permission. Confirm PipeWire GStreamer plugin is available (`gst-inspect-1.0 pipewiresrc`).
+- **Can't reach `https://<your-pc>.<your-tailnet>.ts.net/` from phone:**
+  1. Confirm both devices are signed into the **same Tailscale account**.
+  2. Run `tailscale serve status` on the host — it should show `/` proxying to `http://127.0.0.1:8787`.
+  3. If prompted for operator permission in the setup wizard, click **Grant Permission** (or run `sudo tailscale set --operator=$USER` once).
+- **Still stuck?** Open `./RemoteDesktop-x86_64.AppImage --setup` and expand **Installation Log**, or check `journalctl --user -u bazzite-remote-api.service -n 50`.
+
+---
+
+## Manual Uninstall (Without AppImage)
 
 ```bash
 systemctl --user disable --now bazzite-remote-api.service bazzite-remote-tray.service
@@ -97,6 +121,8 @@ rm -f ~/.local/bin/bazzite-remote \
 tailscale serve off
 ```
 
+---
+
 ## Architecture
 
 | Component | Purpose | Location |
@@ -105,4 +131,6 @@ tailscale serve off
 | `control-plane/portal.py` | XDG Desktop Portal (`RemoteDesktop` + `ScreenCast`) + input injection | `~/.config/bazzite-remote/portal.json` |
 | `control-plane/webrtc_streamer.py` | GStreamer PipeWire capture → `aiortc` WebRTC H.264 + input DataChannel | In-process |
 | `control-plane/tray.py` | Native KDE system tray indicator & quick actions | `bazzite-remote-tray.service` |
+| `desktop/appimage_gui.py` | Native GTK 4 + Libadwaita AppImage installer & management window | Bundled in AppImage |
 | `web/` | React 18 + TypeScript + Tailwind CSS v4 PWA & Info view | `~/.local/share/bazzite-remote/web/dist` |
+| `openapi.yaml` | Versioned `/api/v1/*` OpenAPI 3.1 contract | Bundled in AppImage & ZIP |

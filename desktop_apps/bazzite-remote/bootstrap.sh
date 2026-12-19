@@ -18,6 +18,13 @@ API_ENV="${CONFIG_DIR}/api.env"
 
 NODE_IMAGE="docker.io/library/node:22-alpine"
 API_PORT="8787"
+REBUILD_WEB="${REBUILD_WEB:-0}"
+
+for arg in "$@"; do
+    case "${arg}" in
+        --rebuild-web) REBUILD_WEB=1 ;;
+    esac
+done
 
 log() {
     printf '[bazzite-remote] %s\n' "$*"
@@ -67,22 +74,29 @@ ensure_env_key() {
 # 1. Verify host prerequisites (zero rpm-ostree mutations)
 verify_prerequisites() {
     log "Checking prerequisites (Tailscale, GStreamer, Python, systemd)..."
-    require_cmd tailscale "Bazzite ships Tailscale or provides 'ujust setup-tailscale'."
-    require_cmd gst-inspect-1.0 "GStreamer 1.0 should be preinstalled on Bazzite."
+    if ! command -v tailscale >/dev/null 2>&1; then
+        warn "Tailscale not found — install or run 'ujust setup-tailscale' later, then complete setup in the web wizard."
+    fi
+    if ! command -v gst-inspect-1.0 >/dev/null 2>&1; then
+        warn "gst-inspect-1.0 not found — GStreamer 1.0 + PipeWire plugins are required for screen streaming."
+    else
+        # Verify required GStreamer plugins actually used by webrtc_streamer.py.
+        local plugin
+        for plugin in pipewiresrc videoconvert videorate appsink; do
+            if ! gst-inspect-1.0 "${plugin}" >/dev/null 2>&1; then
+                warn "GStreamer plugin '${plugin}' not found."
+            fi
+        done
+    fi
     require_cmd python3 "Python 3 is required for the control-plane venv."
+    if ! python3 -m venv --help >/dev/null 2>&1; then
+        die "Python 'venv' module is missing. On Debian/Ubuntu run 'sudo apt install python3-venv', or on Fedora install 'python3-virtualenv'/standard python3."
+    fi
     require_cmd systemctl "systemd is required for user services."
     require_cmd loginctl "loginctl is required to enable user lingering."
 
-    # Verify required GStreamer plugins and PyGObject bindings.
-    local plugin
-    for plugin in pipewiresrc webrtcbin rtph264pay; do
-        if ! gst-inspect-1.0 "${plugin}" >/dev/null 2>&1; then
-            warn "GStreamer plugin '${plugin}' not found."
-        fi
-    done
-
-    if ! python3 -c "import gi; gi.require_version('Gst','1.0'); gi.require_version('GstWebRTC','1.0'); gi.require_version('GstSdp','1.0'); from gi.repository import Gio, GLib, Gst, GstWebRTC, GstSdp" >/dev/null 2>&1; then
-        warn "PyGObject GStreamer/WebRTC bindings could not be imported with system python3."
+    if ! python3 -c "import gi; gi.require_version('Gst','1.0'); from gi.repository import Gio, GLib, Gst" >/dev/null 2>&1; then
+        warn "PyGObject GStreamer/Gio bindings could not be imported with system python3."
     fi
 }
 
@@ -138,11 +152,19 @@ setup_control_plane() {
     cp -a "${REPO_DIR}/control-plane/." "${CONTROL_PLANE_DEST}/"
 }
 
-# 5. Build web/ (host npm if available, otherwise rootless node:22-alpine container)
+# 5. Deploy pre-built web/dist/ if present, otherwise build web/ (host npm or rootless node:22-alpine)
 build_web() {
     local web_dir="${REPO_DIR}/web"
+    if [[ -f "${web_dir}/dist/index.html" && "${REBUILD_WEB}" != "1" ]]; then
+        log "Using pre-built frontend bundle from ${web_dir}/dist..."
+        rm -rf "${WEB_DIST_DEST}"
+        mkdir -p "${WEB_DIST_DEST}"
+        cp -a "${web_dir}/dist/." "${WEB_DIST_DEST}/"
+        return
+    fi
+
     if [[ ! -f "${web_dir}/package.json" ]]; then
-        warn "No web/package.json found; skipping frontend build."
+        warn "No pre-built web/dist or web/package.json found; skipping frontend build."
         return
     fi
 
@@ -166,7 +188,7 @@ build_web() {
             "${NODE_IMAGE}" \
             sh -eu -c 'if [ -f package-lock.json ]; then npm ci; else npm install; fi && npm run build'
     else
-        die "Neither 'npm' nor 'podman' is available to build web/."
+        die "Neither pre-built web/dist, 'npm', nor 'podman' is available to install the web UI."
     fi
 
     if [[ -d "${web_dir}/dist" ]]; then
@@ -182,7 +204,7 @@ build_web() {
 # 6. Detect Tailscale DNS (best-effort)
 detect_tailscale_info() {
     TS_DNS=""
-    if tailscale status --json >/dev/null 2>&1; then
+    if command -v tailscale >/dev/null 2>&1 && tailscale status --json >/dev/null 2>&1; then
         TS_DNS="$(python3 -c '
 import json, subprocess, sys
 try:
@@ -247,6 +269,11 @@ install_and_start_service() {
 
 # 9. Configure single Tailscale Serve HTTPS route for / -> 127.0.0.1:8787
 configure_tailscale_serve() {
+    if ! command -v tailscale >/dev/null 2>&1; then
+        warn "Tailscale is not installed yet. Install Tailscale (e.g. 'ujust setup-tailscale'), then open http://127.0.0.1:${API_PORT} to finish setup."
+        return
+    fi
+
     if ! tailscale status >/dev/null 2>&1; then
         warn "Tailscale does not appear connected. Open http://127.0.0.1:${API_PORT} to complete setup."
         return
@@ -254,8 +281,13 @@ configure_tailscale_serve() {
 
     log "Configuring Tailscale Serve HTTPS route (/ -> 127.0.0.1:${API_PORT})..."
     if ! tailscale serve status >/dev/null 2>&1; then
-        warn "Granting current user (${USER}) Tailscale operator permission (one-time sudo prompt)..."
-        sudo tailscale set --operator="${USER}"
+        if [[ -t 0 ]] && [[ -z "${REMOTE_DESKTOP_NONINTERACTIVE:-}" ]]; then
+            warn "Granting current user (${USER}) Tailscale operator permission (one-time sudo prompt)..."
+            sudo tailscale set --operator="${USER}"
+        else
+            log "Skipping Tailscale Serve route in non-interactive mode. Click 'Grant Operator Permission' in the Setup Wizard at http://127.0.0.1:${API_PORT}."
+            return
+        fi
     fi
 
     tailscale serve --bg --https=443 --set-path=/ "http://127.0.0.1:${API_PORT}"
@@ -264,6 +296,12 @@ configure_tailscale_serve() {
         log "Tailscale HTTPS endpoint configured: https://${TS_DNS}/"
     else
         log "Tailscale HTTPS route configured. Run 'tailscale serve status' to inspect."
+    fi
+}
+
+write_version_stamp() {
+    if [[ -f "${REPO_DIR}/VERSION" ]]; then
+        install -m 0644 "${REPO_DIR}/VERSION" "${DATA_DIR}/.version"
     fi
 }
 
@@ -281,6 +319,7 @@ main() {
     if [[ -x "${REPO_DIR}/install-desktop.sh" ]]; then
         "${REPO_DIR}/install-desktop.sh"
     fi
+    write_version_stamp
     log "Bootstrap complete."
 }
 

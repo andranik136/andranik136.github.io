@@ -150,6 +150,8 @@ class StatusResponse(BaseModel):
 
 
 class SetupStateResponse(BaseModel):
+    tailscale_installed: bool
+    tailscale_daemon_active: bool
     tailscale_connected: bool
     tailscale_https_ready: bool
     tailscale_dns: str | None = None
@@ -375,6 +377,34 @@ def _read_tailscale_info() -> tuple[str | None, str | None]:
     _ts_cache["hostname"] = detected_host
     _ts_cache["ipv4"] = detected_ip
     return (env_host or detected_host, env_ip or detected_ip)
+
+
+def _is_tailscale_daemon_active() -> bool:
+    if not shutil.which("tailscale"):
+        return False
+    try:
+        res = subprocess.run(
+            ["systemctl", "is-active", "--quiet", "tailscaled.service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+            check=False,
+        )
+        if res.returncode == 0:
+            return True
+    except Exception:
+        pass
+    try:
+        res = subprocess.run(
+            ["tailscale", "status", "--json"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
 
 
 def _detect_tailscale_state() -> tuple[bool, str | None, str | None]:
@@ -617,7 +647,9 @@ async def get_status() -> StatusResponse:
     summary="Get first-launch onboarding checklist state",
 )
 async def get_setup_state() -> SetupStateResponse:
-    ts_state, https_ready = await asyncio.gather(
+    ts_installed = shutil.which("tailscale") is not None
+    ts_daemon_active, ts_state, https_ready = await asyncio.gather(
+        asyncio.to_thread(_is_tailscale_daemon_active),
         asyncio.to_thread(_detect_tailscale_state),
         asyncio.to_thread(_check_tailscale_https_ready),
     )
@@ -627,6 +659,8 @@ async def get_setup_state() -> SetupStateResponse:
     needs_onboarding = not (ts_connected and https_ready)
 
     return SetupStateResponse(
+        tailscale_installed=ts_installed,
+        tailscale_daemon_active=ts_daemon_active,
         tailscale_connected=ts_connected,
         tailscale_https_ready=https_ready,
         tailscale_dns=ts_dns,
@@ -653,6 +687,20 @@ async def setup_tailscale() -> SetupTailscaleResponse:
             detail="tailscale CLI is not installed or not in PATH on this host.",
         )
 
+    daemon_active = await asyncio.to_thread(_is_tailscale_daemon_active)
+    if not daemon_active:
+        return SetupTailscaleResponse(
+            auth_url=None,
+            connected=False,
+            tailscale_https_ready=False,
+            tailscale_dns=None,
+            needs_operator=True,
+            message=(
+                "Tailscale isn't active on this PC yet. Click 'Start Tailscale & Sign In' "
+                "to start the background service and authorize your account."
+            ),
+        )
+
     connected, dns_name, ipv4 = await asyncio.to_thread(_detect_tailscale_state)
     auth_url: str | None = None
 
@@ -667,14 +715,22 @@ async def setup_tailscale() -> SetupTailscaleResponse:
 
         if not connected and not auth_url and rc != 0:
             lowered = combined.lower()
-            if "access denied" in lowered or "operator" in lowered:
+            if (
+                "failed to connect to local tailscaled" in lowered
+                or "not running" in lowered
+                or "access denied" in lowered
+                or "operator" in lowered
+            ):
                 return SetupTailscaleResponse(
                     auth_url=None,
                     connected=False,
                     tailscale_https_ready=False,
                     tailscale_dns=dns_name,
                     needs_operator=True,
-                    message="Tailscale needs one-time permission to manage connections for your account. Click 'Grant Tailscale Permission' to approve via your desktop password prompt.",
+                    message=(
+                        "Tailscale isn't active on this PC yet. Click 'Start Tailscale & Sign In' "
+                        "to start the background service and authorize your account."
+                    ),
                 )
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -688,7 +744,7 @@ async def setup_tailscale() -> SetupTailscaleResponse:
             tailscale_https_ready=False,
             tailscale_dns=dns_name,
             needs_operator=False,
-            message="Open the Tailscale login URL to authorize this host.",
+            message="Sign in or create a free Tailscale account in your browser to link this PC.",
         )
 
     try:
@@ -750,7 +806,17 @@ async def grant_tailscale_operator() -> SetupTailscaleOperatorResponse:
     username = pwd.getpwuid(os.getuid()).pw_name
     try:
         rc, stdout, stderr = await _run_command(
-            [pkexec, tailscale, "set", f"--operator={username}"],
+            [
+                pkexec,
+                "/bin/sh",
+                "-c",
+                "systemctl enable --now tailscaled.service >/dev/null 2>&1 || true; "
+                "for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S /run/tailscale/tailscaled.sock ] && break; sleep 0.5; done; "
+                '"$1" set --operator="$2"',
+                "remote-desktop-ts-setup",
+                tailscale,
+                username,
+            ],
             timeout=60.0,
         )
     except asyncio.TimeoutError as exc:
@@ -774,7 +840,7 @@ async def grant_tailscale_operator() -> SetupTailscaleOperatorResponse:
     return SetupTailscaleOperatorResponse(
         ok=True,
         operator=username,
-        message=f"Granted Tailscale operator permission to {username}.",
+        message=f"Started Tailscale and granted operator permission to {username}.",
     )
 
 

@@ -290,7 +290,7 @@
 
                             <div class="portfolio-footer">
                                 <a :href="item.link" :download="item.downloadName || null" class="btn-card-primary">
-                                    <span>{{ item.downloadName ? (item.downloadName.endsWith('.zip') ? 'Download (.zip)' : 'Download (.tar.gz)') : (item.videoSrc ? 'Watch Video' : 'View Project') }}</span>
+                                    <span>{{ item.downloadName ? (item.downloadName.endsWith('.AppImage') ? 'Download (.AppImage)' : (item.downloadName.endsWith('.zip') ? 'Download (.zip)' : 'Download (.tar.gz)')) : (item.videoSrc ? 'Watch Video' : 'View Project') }}</span>
                                     <svg v-if="item.downloadName" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
                                     <svg v-else-if="item.videoSrc" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>
                                     <svg v-else xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"></path><path d="m12 5 7 7-7 7"></path></svg>
@@ -347,7 +347,7 @@
                         Close
                     </button>
                     <a :href="previewItem.link" :download="previewItem.downloadName || null" class="btn-hud-primary" style="padding: 0.75rem 1.75rem;">
-                        <span>{{ previewItem.downloadName ? (previewItem.downloadName.endsWith('.zip') ? 'Download Package (.zip)' : 'Download Package (.tar.gz)') : (previewItem.videoSrc ? 'Open Video Page' : 'Launch Full Project') }}</span>
+                        <span>{{ previewItem.downloadName ? (previewItem.downloadName.endsWith('.AppImage') ? 'Download (.AppImage)' : (previewItem.downloadName.endsWith('.zip') ? 'Download Package (.zip)' : 'Download Package (.tar.gz)')) : (previewItem.videoSrc ? 'Open Video Page' : 'Launch Full Project') }}</span>
                         <svg v-if="previewItem.downloadName" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
                         <svg v-else xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"></path><path d="m12 5 7 7-7 7"></path></svg>
                     </a>
@@ -412,10 +412,10 @@
                         title: 'Remote Desktop',
                         date: 'December 2026',
                         category: 'Desktop Apps',
-                        description: 'A zero-dependency, user-space remote desktop & iOS-ready PWA for Bazzite Linux (KDE Wayland) over Tailscale HTTPS. Captures screens natively via XDG Desktop Portal + PipeWire and streams WebRTC H.264 with a 30 FPS Desktop / 60 FPS+ Gaming toggle, multi-touch trackpad with cursor acceleration & sensitivity slider, remote keyboard, KDE app launcher & system tray, and an interactive architecture guide.',
+                        description: 'A single-file AppImage remote desktop & iOS-ready PWA for Bazzite Linux (KDE Wayland) over Tailscale HTTPS — zero terminal commands, Node.js, or Podman required. Automatically checks and starts Tailscale with guided sign-in and phone/device setup, streams natively via XDG Desktop Portal + PipeWire + WebRTC H.264 (30 FPS Desktop / 60 FPS+ Gaming), and includes a multi-touch trackpad with cursor acceleration, sensitivity slider, remote keyboard, and KDE system tray.',
                         image: '/media/project-previews/remote-desktop.png',
-                        link: '/desktop_apps/remote-desktop.zip',
-                        downloadName: 'remote-desktop.zip'
+                        link: '/desktop_apps/RemoteDesktop-x86_64.AppImage',
+                        downloadName: 'RemoteDesktop-x86_64.AppImage'
                     },
                     {
                         id: 39,

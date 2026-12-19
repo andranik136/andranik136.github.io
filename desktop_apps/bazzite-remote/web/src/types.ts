@@ -48,6 +48,8 @@ export interface StatusResponse {
 }
 
 export interface SetupStateResponse {
+  tailscale_installed: boolean;
+  tailscale_daemon_active: boolean;
   tailscale_connected: boolean;
   tailscale_https_ready: boolean;
   tailscale_dns: string | null;
