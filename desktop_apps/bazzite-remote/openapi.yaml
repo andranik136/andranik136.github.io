@@ -324,6 +324,175 @@ paths:
               schema:
                 $ref: "#/components/schemas/AudioInfo"
 
+  /api/v1/lan/config:
+    post:
+      tags: [LAN]
+      summary: Enable or configure Local Network (LAN) HTTPS/HTTP listeners
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LanConfigRequest"
+      responses:
+        "200":
+          description: Updated LAN configuration and listener state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LanInfo"
+
+  /api/v1/lan/pin/rotate:
+    post:
+      tags: [LAN]
+      summary: Rotate the 6-digit LAN access PIN and revoke existing LAN sessions
+      responses:
+        "200":
+          description: Updated LAN configuration with rotated PIN
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LanInfo"
+
+  /api/v1/lan/firewall:
+    post:
+      tags: [LAN]
+      summary: Open TCP ports 8788 and 8789 on firewalld via Polkit prompt
+      responses:
+        "200":
+          description: Updated LAN configuration after opening firewall ports
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LanInfo"
+        "403":
+          description: Authorization cancelled or denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Failed to open firewall ports
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "501":
+          description: pkexec or firewall-cmd not available
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "504":
+          description: Timed out waiting for desktop prompt
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/lan/ca.crt:
+    get:
+      tags: [LAN]
+      summary: Download the Local Root CA certificate for trusting Local HTTPS
+      responses:
+        "200":
+          description: PEM-encoded X.509 Local Root CA certificate
+          content:
+            application/x-x509-ca-cert:
+              schema:
+                type: string
+                format: binary
+
+  /api/v1/lan/auth/status:
+    get:
+      tags: [LAN]
+      summary: Check whether the current origin requires LAN PIN/QR authentication
+      responses:
+        "200":
+          description: Current authentication requirement and status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LanAuthStatusResponse"
+
+  /api/v1/lan/auth/pin:
+    post:
+      tags: [LAN]
+      summary: Authenticate a local network device using the 6-digit PIN
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LanPinAuthRequest"
+      responses:
+        "200":
+          description: Authentication succeeded and HttpOnly session cookie issued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LanAuthResponse"
+        "401":
+          description: Incorrect PIN
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Too many failed PIN attempts
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/lan/auth/token:
+    post:
+      tags: [LAN]
+      summary: Authenticate a local network device using a signed QR token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LanTokenAuthRequest"
+      responses:
+        "200":
+          description: Authentication succeeded and HttpOnly session cookie issued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LanAuthResponse"
+        "401":
+          description: Invalid or rotated QR login token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/share/public:
+    get:
+      tags: [Share]
+      summary: Get minimal public metadata for a valid view-only screen share token
+      parameters:
+        - name: token
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Public screen share status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PublicShareResponse"
+        "403":
+          description: Share link is invalid or inactive
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
 components:
   schemas:
     GpuInfo:
@@ -405,6 +574,7 @@ components:
         - screen_share
         - active_session
         - tailscale
+        - lan
         - default_profile
         - profiles
         - timestamp
@@ -426,6 +596,8 @@ components:
           enum: [desktop, gamemode, unknown]
         tailscale:
           $ref: "#/components/schemas/TailscaleInfo"
+        lan:
+          $ref: "#/components/schemas/LanInfo"
         default_profile:
           type: string
           enum: [performance, standard, quality]
@@ -457,6 +629,14 @@ components:
         tailscale_https_ready:
           type: boolean
         tailscale_dns:
+          type: [string, "null"]
+        lan_enabled:
+          type: boolean
+          default: false
+        lan_https_ready:
+          type: boolean
+          default: false
+        lan_url:
           type: [string, "null"]
         portal_ready:
           type: boolean
@@ -607,6 +787,136 @@ components:
           type: [string, "null"]
         watch_url:
           type: [string, "null"]
+        lan_watch_url:
+          type: [string, "null"]
+        viewer_count:
+          type: integer
+        mute_host_audio:
+          type: boolean
+
+    LanInfo:
+      type: object
+      required:
+        - enabled
+        - https_enabled
+        - https_active
+        - http_active
+        - prefer_lan_onboarding
+      properties:
+        enabled:
+          type: boolean
+        https_enabled:
+          type: boolean
+        https_active:
+          type: boolean
+        http_active:
+          type: boolean
+        prefer_lan_onboarding:
+          type: boolean
+        ipv4:
+          type: [string, "null"]
+        ipv4_addresses:
+          type: array
+          items:
+            type: string
+        mdns_hostname:
+          type: [string, "null"]
+        https_port:
+          type: integer
+          default: 8788
+        http_port:
+          type: integer
+          default: 8789
+        https_url:
+          type: [string, "null"]
+        http_url:
+          type: [string, "null"]
+        https_qr_url:
+          type: [string, "null"]
+        http_qr_url:
+          type: [string, "null"]
+        pin:
+          type: [string, "null"]
+        ca_available:
+          type: boolean
+        ca_fingerprint:
+          type: [string, "null"]
+        firewall_open:
+          type: boolean
+        firewall_needs_action:
+          type: boolean
+        error:
+          type: [string, "null"]
+
+    LanConfigRequest:
+      type: object
+      properties:
+        enabled:
+          type: [boolean, "null"]
+        https_enabled:
+          type: [boolean, "null"]
+        prefer_lan_onboarding:
+          type: [boolean, "null"]
+
+    LanAuthStatusResponse:
+      type: object
+      required:
+        - required
+        - authenticated
+        - hostname
+      properties:
+        required:
+          type: boolean
+        authenticated:
+          type: boolean
+        hostname:
+          type: string
+        https_url:
+          type: [string, "null"]
+        http_url:
+          type: [string, "null"]
+        ca_available:
+          type: boolean
+
+    LanPinAuthRequest:
+      type: object
+      required:
+        - pin
+      properties:
+        pin:
+          type: string
+
+    LanTokenAuthRequest:
+      type: object
+      required:
+        - token
+      properties:
+        token:
+          type: string
+
+    LanAuthResponse:
+      type: object
+      required:
+        - ok
+        - message
+      properties:
+        ok:
+          type: boolean
+        message:
+          type: string
+
+    PublicShareResponse:
+      type: object
+      required:
+        - active
+        - hostname
+        - viewer_count
+        - mute_host_audio
+      properties:
+        active:
+          type: boolean
+        hostname:
+          type: string
         viewer_count:
           type: integer
         mute_host_audio:

@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build script for RemoteDesktop-x86_64.AppImage (Type 2 AppImage)
+# Build script for RemoteDesktop-<version>-x86_64.AppImage (Type 2 AppImage)
 # Requires: mksquashfs, python3 + Rsvg/cairo, and the static AppImage type2-runtime binary.
 # Bundles the pre-built web/dist/ frontend so external computers never need Node, npm, or Podman.
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-OUT_APPIMAGE="${1:-${REPO_DIR}/../RemoteDesktop-x86_64.AppImage}"
+APP_VERSION="$(tr -d '[:space:]' < "${REPO_DIR}/VERSION")"
+DEFAULT_OUT_APPIMAGE="${REPO_DIR}/../RemoteDesktop-${APP_VERSION}-x86_64.AppImage"
+OUT_APPIMAGE="${1:-${DEFAULT_OUT_APPIMAGE}}"
 RUNTIME_CACHE="${RUNTIME_CACHE:-/tmp/appimage-type2-runtime-x86_64}"
 RUNTIME_URL="https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64"
 REBUILD_WEB="${REBUILD_WEB:-0}"
@@ -17,7 +19,7 @@ for arg in "$@"; do
     esac
 done
 if [[ "${1:-}" == "--rebuild-web" ]]; then
-    OUT_APPIMAGE="${REPO_DIR}/../RemoteDesktop-x86_64.AppImage"
+    OUT_APPIMAGE="${DEFAULT_OUT_APPIMAGE}"
 fi
 
 log() {
@@ -74,7 +76,7 @@ cp -a "${REPO_DIR}/openapi.yaml" "${SHARE}/openapi.yaml"
 install -m 0755 "${REPO_DIR}/bootstrap.sh" "${SHARE}/bootstrap.sh"
 install -m 0755 "${REPO_DIR}/install-desktop.sh" "${SHARE}/install-desktop.sh"
 
-for f in main.py portal.py tray.py window.py webrtc_streamer.py display.py audio.py requirements.txt; do
+for f in main.py portal.py tray.py window.py webrtc_streamer.py display.py audio.py lan.py requirements.txt; do
     cp -a "${REPO_DIR}/control-plane/${f}" "${SHARE}/control-plane/${f}"
 done
 
@@ -150,7 +152,7 @@ usage() {
     cat <<'USAGE'
 Remote Desktop (Bazzite Linux / KDE Wayland)
 
-Usage: RemoteDesktop-x86_64.AppImage [OPTION]
+Usage: RemoteDesktop-<version>-x86_64.AppImage [OPTION]
 
 Options:
   (no option)   Open the setup GUI, or launch Remote Desktop if already installed & running

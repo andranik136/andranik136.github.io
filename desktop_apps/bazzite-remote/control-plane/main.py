@@ -18,13 +18,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, status
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from audio import HostAudioManager
 from display import DisplayManager, DisplayPresetId
+from lan import API_PORT as LAN_PRIMARY_PORT, LAN_COOKIE_MAX_AGE, LAN_COOKIE_NAME, LAN_HTTP_PORT, LAN_HTTPS_PORT, LanManager
 from portal import PortalSession
 from webrtc_streamer import PeerMode, StreamHub, detect_gst_encoder
 
@@ -150,6 +151,65 @@ class ScreenShareInfo(BaseModel):
     active: bool
     token: str | None = None
     watch_url: str | None = None
+    lan_watch_url: str | None = None
+    viewer_count: int = 0
+    mute_host_audio: bool = False
+
+
+class LanInfo(BaseModel):
+    enabled: bool
+    https_enabled: bool
+    https_active: bool
+    http_active: bool
+    prefer_lan_onboarding: bool
+    ipv4: str | None = None
+    ipv4_addresses: list[str] = []
+    mdns_hostname: str | None = None
+    https_port: int = LAN_HTTPS_PORT
+    http_port: int = LAN_HTTP_PORT
+    https_url: str | None = None
+    http_url: str | None = None
+    https_qr_url: str | None = None
+    http_qr_url: str | None = None
+    pin: str | None = None
+    ca_available: bool = False
+    ca_fingerprint: str | None = None
+    firewall_open: bool = True
+    firewall_needs_action: bool = False
+    error: str | None = None
+
+
+class LanConfigRequest(BaseModel):
+    enabled: bool | None = None
+    https_enabled: bool | None = None
+    prefer_lan_onboarding: bool | None = None
+
+
+class LanAuthStatusResponse(BaseModel):
+    required: bool
+    authenticated: bool
+    hostname: str
+    https_url: str | None = None
+    http_url: str | None = None
+    ca_available: bool = False
+
+
+class LanPinAuthRequest(BaseModel):
+    pin: str
+
+
+class LanTokenAuthRequest(BaseModel):
+    token: str
+
+
+class LanAuthResponse(BaseModel):
+    ok: bool
+    message: str
+
+
+class PublicShareResponse(BaseModel):
+    active: bool
+    hostname: str
     viewer_count: int = 0
     mute_host_audio: bool = False
 
@@ -171,6 +231,7 @@ class StatusResponse(BaseModel):
     screen_share: ScreenShareInfo
     active_session: Literal["desktop", "gamemode", "unknown"]
     tailscale: TailscaleInfo
+    lan: LanInfo
     default_profile: Literal["performance", "standard", "quality"] = "standard"
     profiles: list[StreamProfile]
     timestamp: str
@@ -182,6 +243,9 @@ class SetupStateResponse(BaseModel):
     tailscale_connected: bool
     tailscale_https_ready: bool
     tailscale_dns: str | None = None
+    lan_enabled: bool = False
+    lan_https_ready: bool = False
+    lan_url: str | None = None
     portal_ready: bool
     needs_onboarding: bool
 
@@ -274,6 +338,7 @@ class ErrorResponse(BaseModel):
 _portal = PortalSession(_get_portal_token_path())
 _display = DisplayManager(_get_config_dir())
 _audio = HostAudioManager(_get_config_dir())
+_lan = LanManager(_get_config_dir())
 _hub = StreamHub()
 _stream_lock = asyncio.Lock()
 _share_state: dict[str, Any] = {
@@ -288,10 +353,17 @@ def _build_screen_share_info(ts_hostname: str | None) -> ScreenShareInfo:
     active = bool(_share_state["active"])
     token = str(_share_state["token"]) if active and _share_state["token"] else None
     watch_url = f"https://{ts_hostname}/?watch={token}" if (active and token and ts_hostname) else None
+    lan_watch_url: str | None = None
+    if active and token and _lan.is_enabled():
+        lan_info = _lan.get_info(include_secrets=False)
+        base = lan_info.get("https_url") or lan_info.get("http_url")
+        if base:
+            lan_watch_url = f"{base}/?watch={token}"
     return ScreenShareInfo(
         active=active,
         token=token,
         watch_url=watch_url,
+        lan_watch_url=lan_watch_url,
         viewer_count=_hub.viewer_count(),
         mute_host_audio=bool(_share_state["mute_host_audio"]),
     )
@@ -679,9 +751,11 @@ def _detect_active_session() -> Literal["desktop", "gamemode", "unknown"]:
 async def _lifespan(_app: FastAPI):
     # Clean up any leftover virtual audio sink from a prior crash/restart.
     await asyncio.to_thread(_audio.restore)
+    await _lan.sync_servers(_app)
     try:
         yield
     finally:
+        await _lan.stop_servers()
         await _hub.kick_mode("watch")
         await _hub.kick_mode("control")
         await asyncio.to_thread(_audio.restore)
@@ -691,13 +765,50 @@ async def _lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="Bazzite Remote Control Plane API",
-    version="2.1.0",
+    version="2.2.0",
     description=(
         "Self-contained Bazzite Remote API backed by KDE RemoteDesktop/ScreenCast "
-        "portals, PipeWire video/audio, and aiortc WebRTC multi-viewer streaming."
+        "portals, PipeWire video/audio, and aiortc WebRTC multi-viewer streaming "
+        "over Tailscale HTTPS or Local Network (LAN) HTTPS/HTTP."
     ),
     lifespan=_lifespan,
 )
+
+_LAN_PUBLIC_API_PATHS = frozenset(
+    {
+        "/api/v1/lan/auth/status",
+        "/api/v1/lan/auth/pin",
+        "/api/v1/lan/auth/token",
+        "/api/v1/lan/ca.crt",
+        "/api/v1/share/public",
+    }
+)
+
+
+def _scope_server_port(scope: dict[str, Any]) -> int:
+    server = scope.get("server")
+    if isinstance(server, (tuple, list)) and len(server) >= 2 and isinstance(server[1], int):
+        return server[1]
+    return LAN_PRIMARY_PORT
+
+
+@app.middleware("http")
+async def lan_auth_middleware(request: Request, call_next):
+    server_port = _scope_server_port(request.scope)
+    if server_port in (LAN_HTTPS_PORT, LAN_HTTP_PORT):
+        request.state.is_lan = True
+        authed = _lan.verify_session_cookie(request.cookies.get(LAN_COOKIE_NAME))
+        request.state.lan_authenticated = authed
+        path = request.url.path
+        if path.startswith("/api/") and path not in _LAN_PUBLIC_API_PATHS and not authed:
+            return JSONResponse(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                content={"detail": "Local network authentication required."},
+            )
+    else:
+        request.state.is_lan = False
+        request.state.lan_authenticated = True
+    return await call_next(request)
 
 
 @app.get(
@@ -706,9 +817,11 @@ app = FastAPI(
     tags=["Status"],
     summary="Get host, GPU encoder, KDE portal, session, and stream profile status",
 )
-async def get_status() -> StatusResponse:
+async def get_status(request: Request) -> StatusResponse:
     ts_hostname, ts_ipv4 = await asyncio.to_thread(_read_tailscale_info)
     portal_status = _portal.get_status()
+    is_lan = bool(getattr(request.state, "is_lan", False))
+    lan_info = await asyncio.to_thread(_lan.get_info, include_secrets=not is_lan)
 
     web_url = f"https://{ts_hostname}" if ts_hostname else None
     host_label = socket.gethostname()
@@ -737,6 +850,7 @@ async def get_status() -> StatusResponse:
             ipv4=ts_ipv4,
             web_url=web_url,
         ),
+        lan=LanInfo(**lan_info),
         default_profile="standard",
         profiles=_default_profiles(),
         timestamp=_iso_utc(datetime.now(timezone.utc)),
@@ -751,15 +865,19 @@ async def get_status() -> StatusResponse:
 )
 async def get_setup_state() -> SetupStateResponse:
     ts_installed = shutil.which("tailscale") is not None
-    ts_daemon_active, ts_state, https_ready = await asyncio.gather(
+    ts_daemon_active, ts_state, https_ready, lan_info = await asyncio.gather(
         asyncio.to_thread(_is_tailscale_daemon_active),
         asyncio.to_thread(_detect_tailscale_state),
         asyncio.to_thread(_check_tailscale_https_ready),
+        asyncio.to_thread(_lan.get_info, include_secrets=False),
     )
     ts_connected, ts_dns, _ = ts_state
+    lan_enabled = bool(lan_info["enabled"])
+    lan_https_ready = bool(lan_info["https_active"])
+    lan_url = lan_info["https_url"] or lan_info["http_url"]
     portal_status = _portal.get_status()
     portal_ready = portal_status.has_restore_token or portal_status.state == "ready"
-    needs_onboarding = not (ts_connected and https_ready)
+    needs_onboarding = not ((ts_connected and https_ready) or lan_enabled)
 
     return SetupStateResponse(
         tailscale_installed=ts_installed,
@@ -767,6 +885,9 @@ async def get_setup_state() -> SetupStateResponse:
         tailscale_connected=ts_connected,
         tailscale_https_ready=https_ready,
         tailscale_dns=ts_dns,
+        lan_enabled=lan_enabled,
+        lan_https_ready=lan_https_ready,
+        lan_url=lan_url,
         portal_ready=portal_ready,
         needs_onboarding=needs_onboarding,
     )
@@ -1217,6 +1338,207 @@ async def set_host_audio_mute(payload: HostAudioMuteRequest) -> AudioInfo:
 
 
 # ---------------------------------------------------------------------------
+# Local Network (Tailscale-less) HTTPS/HTTP & Authentication Endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.post(
+    "/api/v1/lan/config",
+    response_model=LanInfo,
+    tags=["LAN"],
+    summary="Enable or configure Local Network (LAN) HTTPS/HTTP listeners",
+)
+async def configure_lan(payload: LanConfigRequest, request: Request) -> LanInfo:
+    _lan.update_config(
+        enabled=payload.enabled,
+        https_enabled=payload.https_enabled,
+        prefer_lan_onboarding=payload.prefer_lan_onboarding,
+    )
+    await _lan.sync_servers(app)
+    is_lan = bool(getattr(request.state, "is_lan", False))
+    data = await asyncio.to_thread(_lan.get_info, include_secrets=not is_lan)
+    return LanInfo(**data)
+
+
+@app.post(
+    "/api/v1/lan/pin/rotate",
+    response_model=LanInfo,
+    tags=["LAN"],
+    summary="Rotate the 6-digit LAN access PIN and revoke existing LAN sessions",
+)
+async def rotate_lan_pin(request: Request) -> LanInfo:
+    _lan.rotate_pin()
+    is_lan = bool(getattr(request.state, "is_lan", False))
+    data = await asyncio.to_thread(_lan.get_info, include_secrets=not is_lan)
+    return LanInfo(**data)
+
+
+@app.post(
+    "/api/v1/lan/firewall",
+    response_model=LanInfo,
+    responses={
+        403: {"model": ErrorResponse, "description": "Authorization cancelled or denied"},
+        500: {"model": ErrorResponse, "description": "Failed to open firewall ports"},
+        501: {"model": ErrorResponse, "description": "pkexec or firewall-cmd not available"},
+        504: {"model": ErrorResponse, "description": "Timed out waiting for desktop prompt"},
+    },
+    tags=["LAN"],
+    summary="Open TCP ports 8788 and 8789 on firewalld via Polkit prompt",
+)
+async def open_lan_firewall(request: Request) -> LanInfo:
+    try:
+        await _lan.open_firewall_async()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except TimeoutError as exc:
+        raise HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)
+        ) from exc
+
+    is_lan = bool(getattr(request.state, "is_lan", False))
+    data = await asyncio.to_thread(_lan.get_info, include_secrets=not is_lan)
+    return LanInfo(**data)
+
+
+@app.get(
+    "/api/v1/lan/ca.crt",
+    tags=["LAN"],
+    summary="Download the Local Root CA certificate for trusting Local HTTPS",
+)
+async def download_lan_ca_cert():
+    ca_path = _lan.get_ca_cert_path()
+    if ca_path is None:
+        try:
+            await asyncio.to_thread(_lan.ensure_certificates)
+            ca_path = _lan.get_ca_cert_path()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Could not generate Local CA certificate: {exc}",
+            ) from exc
+    if ca_path is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Local CA certificate is not available.",
+        )
+    return FileResponse(
+        ca_path,
+        media_type="application/x-x509-ca-cert",
+        filename="remote-desktop-ca.crt",
+    )
+
+
+@app.get(
+    "/api/v1/lan/auth/status",
+    response_model=LanAuthStatusResponse,
+    tags=["LAN"],
+    summary="Check whether the current origin requires LAN PIN/QR authentication",
+)
+async def get_lan_auth_status(request: Request) -> LanAuthStatusResponse:
+    is_lan = bool(getattr(request.state, "is_lan", False))
+    authenticated = bool(getattr(request.state, "lan_authenticated", not is_lan))
+    lan_info = await asyncio.to_thread(_lan.get_info, include_secrets=False)
+    return LanAuthStatusResponse(
+        required=is_lan,
+        authenticated=authenticated,
+        hostname=socket.gethostname().split(".", 1)[0],
+        https_url=lan_info["https_url"],
+        http_url=lan_info["http_url"],
+        ca_available=bool(lan_info["ca_available"]),
+    )
+
+
+def _set_lan_session_cookie(request: Request, response: Response) -> None:
+    cookie_value = _lan.issue_session_cookie_value()
+    response.set_cookie(
+        key=LAN_COOKIE_NAME,
+        value=cookie_value,
+        max_age=LAN_COOKIE_MAX_AGE,
+        httponly=True,
+        samesite="lax",
+        secure=(request.url.scheme == "https"),
+        path="/",
+    )
+
+
+@app.post(
+    "/api/v1/lan/auth/pin",
+    response_model=LanAuthResponse,
+    responses={
+        401: {"model": ErrorResponse, "description": "Incorrect PIN"},
+        429: {"model": ErrorResponse, "description": "Too many failed PIN attempts"},
+    },
+    tags=["LAN"],
+    summary="Authenticate a local network device using the 6-digit PIN",
+)
+async def auth_lan_with_pin(
+    payload: LanPinAuthRequest, request: Request, response: Response
+) -> LanAuthResponse:
+    client_ip = request.client.host if request.client else "unknown"
+    try:
+        ok = _lan.verify_pin(payload.pin, client_ip)
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
+    if not ok:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect 6-digit PIN. Check the Host tab on your PC.",
+        )
+    _set_lan_session_cookie(request, response)
+    return LanAuthResponse(ok=True, message="Device unlocked for local network control.")
+
+
+@app.post(
+    "/api/v1/lan/auth/token",
+    response_model=LanAuthResponse,
+    responses={
+        401: {"model": ErrorResponse, "description": "Invalid or rotated QR login token"},
+    },
+    tags=["LAN"],
+    summary="Authenticate a local network device using a signed QR token",
+)
+async def auth_lan_with_token(
+    payload: LanTokenAuthRequest, request: Request, response: Response
+) -> LanAuthResponse:
+    if not _lan.verify_qr_token(payload.token):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="QR login link is invalid or expired. Scan the current QR code or enter the PIN.",
+        )
+    _set_lan_session_cookie(request, response)
+    return LanAuthResponse(ok=True, message="Device authenticated via QR code.")
+
+
+@app.get(
+    "/api/v1/share/public",
+    response_model=PublicShareResponse,
+    responses={
+        403: {"model": ErrorResponse, "description": "Share link is invalid or inactive"},
+    },
+    tags=["Share"],
+    summary="Get minimal public metadata for a valid view-only screen share token",
+)
+async def get_public_share_info(token: str = "") -> PublicShareResponse:
+    active = bool(_share_state["active"])
+    share_token = str(_share_state["token"] or "")
+    if not active or not share_token or not secrets.compare_digest(token.strip(), share_token):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Screen share is not active or this link has expired.",
+        )
+    return PublicShareResponse(
+        active=True,
+        hostname=socket.gethostname().split(".", 1)[0],
+        viewer_count=_hub.viewer_count(),
+        mute_host_audio=bool(_share_state["mute_host_audio"]),
+    )
+
+
+# ---------------------------------------------------------------------------
 # WebRTC Signaling & Input WebSocket (/api/v1/stream/ws)
 # ---------------------------------------------------------------------------
 
@@ -1227,6 +1549,17 @@ async def stream_websocket(websocket: WebSocket) -> None:
 
     raw_mode = websocket.query_params.get("mode", "control").strip().lower()
     mode: PeerMode = "watch" if raw_mode == "watch" else "control"
+    server_port = _scope_server_port(websocket.scope)
+
+    # Security boundary: LAN control sessions require a valid session cookie.
+    if server_port in (LAN_HTTPS_PORT, LAN_HTTP_PORT) and mode == "control":
+        if not _lan.verify_session_cookie(websocket.cookies.get(LAN_COOKIE_NAME)):
+            await _safe_ws_send(
+                websocket,
+                {"type": "error", "message": "Local network authentication required."},
+            )
+            await websocket.close(code=4401)
+            return
     token = websocket.query_params.get("token", "")
     profile_id = websocket.query_params.get("profile", "standard")
     fps, bitrate_kbps = _profile_params(profile_id)

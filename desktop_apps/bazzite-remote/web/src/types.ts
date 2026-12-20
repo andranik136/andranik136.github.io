@@ -44,6 +44,57 @@ export interface ScreenShareInfo {
   active: boolean;
   token: string | null;
   watch_url: string | null;
+  lan_watch_url: string | null;
+  viewer_count: number;
+  mute_host_audio: boolean;
+}
+
+export interface LanInfo {
+  enabled: boolean;
+  https_enabled: boolean;
+  https_active: boolean;
+  http_active: boolean;
+  prefer_lan_onboarding: boolean;
+  ipv4: string | null;
+  ipv4_addresses: string[];
+  mdns_hostname: string | null;
+  https_port: number;
+  http_port: number;
+  https_url: string | null;
+  http_url: string | null;
+  https_qr_url: string | null;
+  http_qr_url: string | null;
+  pin: string | null;
+  ca_available: boolean;
+  ca_fingerprint: string | null;
+  firewall_open: boolean;
+  firewall_needs_action: boolean;
+  error: string | null;
+}
+
+export interface LanConfigRequest {
+  enabled?: boolean;
+  https_enabled?: boolean;
+  prefer_lan_onboarding?: boolean;
+}
+
+export interface LanAuthStatusResponse {
+  required: boolean;
+  authenticated: boolean;
+  hostname: string;
+  https_url: string | null;
+  http_url: string | null;
+  ca_available: boolean;
+}
+
+export interface LanAuthResponse {
+  ok: boolean;
+  message: string;
+}
+
+export interface PublicShareResponse {
+  active: boolean;
+  hostname: string;
   viewer_count: number;
   mute_host_audio: boolean;
 }
@@ -65,6 +116,7 @@ export interface StatusResponse {
   screen_share: ScreenShareInfo;
   active_session: SessionMode;
   tailscale: TailscaleInfo;
+  lan: LanInfo;
   default_profile: StreamProfileId;
   profiles: StreamProfile[];
   timestamp: string;
@@ -76,6 +128,9 @@ export interface SetupStateResponse {
   tailscale_connected: boolean;
   tailscale_https_ready: boolean;
   tailscale_dns: string | null;
+  lan_enabled: boolean;
+  lan_https_ready: boolean;
+  lan_url: string | null;
   portal_ready: boolean;
   needs_onboarding: boolean;
 }

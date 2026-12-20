@@ -14,6 +14,7 @@ import {
   Check,
   Copy,
   Cpu,
+  Download,
   Eye,
   Gamepad2,
   Info,
@@ -33,14 +34,19 @@ import {
   Users,
   Volume2,
   VolumeX,
+  Wifi,
   WifiOff,
 } from 'lucide-react';
 import {
   ApiError,
   authorizePortal,
+  configureLan,
+  fetchPublicShare,
   fetchSetupState,
   fetchStatus,
+  openLanFirewall,
   restartHostService,
+  rotateLanPin,
   setHostAudioMute,
   startScreenShare,
   stopScreenShare,
@@ -48,10 +54,13 @@ import {
   triggerPowerAction,
 } from './api';
 import { InfoView } from './components/InfoView';
+import { LanAuthGate } from './components/LanAuthGate';
 import { OnboardingWizard } from './components/OnboardingWizard';
 import { StreamViewer } from './components/StreamViewer';
 import type {
+  LanInfo,
   PowerAction,
+  PublicShareResponse,
   SessionMode,
   SetupStateResponse,
   StatusResponse,
@@ -60,6 +69,8 @@ import type {
 } from './types';
 
 type ViewTab = 'remote' | 'host';
+type ShareChannel = 'tailscale' | 'lan';
+type LanScheme = 'https' | 'http';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -136,6 +147,12 @@ function getWatchTokenFromUrl(): string | null {
   return val || null;
 }
 
+function getLanAuthTokenFromUrl(): string | null {
+  if (typeof window === 'undefined') return null;
+  const val = new URLSearchParams(window.location.search).get('lan_auth')?.trim();
+  return val || null;
+}
+
 function formatSessionLabel(session: SessionMode): string {
   if (session === 'gamemode') return 'Game Mode';
   if (session === 'desktop') return 'KDE Desktop';
@@ -158,6 +175,13 @@ export default function App() {
   const [streaming, setStreaming] = useState(false);
   const [watchingToken, setWatchingToken] = useState<string | null>(null);
   const [urlWatchToken] = useState<string | null>(getWatchTokenFromUrl);
+  const [urlLanAuthToken, setUrlLanAuthToken] = useState<string | null>(getLanAuthTokenFromUrl);
+  const [lanAuthRequired, setLanAuthRequired] = useState(false);
+  const [publicShareInfo, setPublicShareInfo] = useState<PublicShareResponse | null>(null);
+  const [shareChannel, setShareChannel] = useState<ShareChannel | null>(null);
+  const [watchChannel, setWatchChannel] = useState<ShareChannel | null>(null);
+  const [lanScheme, setLanScheme] = useState<LanScheme>('https');
+  const [copiedPin, setCopiedPin] = useState(false);
   const [selectedProfileId, setSelectedProfileId] = useState<StreamProfileId>(loadSavedTier);
 
   const [copiedUrl, setCopiedUrl] = useState(false);
@@ -189,19 +213,36 @@ export default function App() {
         isInitial ? fetchSetupState().catch(() => null) : Promise.resolve(null),
       ]);
       setStatusData(data);
+      setLanAuthRequired(false);
       if (setup) {
         setSetupState(setup);
       }
       setFetchError(null);
     } catch (err) {
-      setFetchError(
-        err instanceof ApiError ? err.message : 'Unable to reach host service.',
-      );
+      if (err instanceof ApiError && err.status === 401) {
+        if (urlWatchToken) {
+          setLanAuthRequired(false);
+          try {
+            const pub = await fetchPublicShare(urlWatchToken);
+            setPublicShareInfo(pub);
+            setFetchError(null);
+          } catch {
+            setPublicShareInfo(null);
+          }
+        } else {
+          setLanAuthRequired(true);
+          setFetchError(null);
+        }
+      } else {
+        setFetchError(
+          err instanceof ApiError ? err.message : 'Unable to reach host service.',
+        );
+      }
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [urlWatchToken]);
 
   useEffect(() => {
     void loadStatus(true);
@@ -303,7 +344,7 @@ export default function App() {
     setStreaming(true);
   };
 
-  const handleCopyText = async (value: string, target: 'url' | 'host' | 'watch') => {
+  const handleCopyText = async (value: string, target: 'url' | 'host' | 'watch' | 'pin') => {
     try {
       await navigator.clipboard.writeText(value);
       if (target === 'url') {
@@ -312,12 +353,104 @@ export default function App() {
       } else if (target === 'watch') {
         setCopiedWatchUrl(true);
         window.setTimeout(() => setCopiedWatchUrl(false), 2000);
+      } else if (target === 'pin') {
+        setCopiedPin(true);
+        window.setTimeout(() => setCopiedPin(false), 2000);
       } else {
         setCopiedHost(true);
         window.setTimeout(() => setCopiedHost(false), 2000);
       }
     } catch {
       // Ignore clipboard denials on insecure HTTP contexts.
+    }
+  };
+
+  const applyLanUpdate = (nextLan: LanInfo) => {
+    setStatusData((prev) => (prev ? { ...prev, lan: nextLan } : prev));
+  };
+
+  const handleToggleLan = async (enabled: boolean) => {
+    setActionBusy('lan-toggle');
+    setBanner(null);
+    try {
+      const next = await configureLan({ enabled });
+      applyLanUpdate(next);
+      if (next.error) {
+        setBanner({ text: next.error, tone: 'error' });
+      } else {
+        setBanner({
+          text: enabled
+            ? 'Local Wi-Fi access enabled (HTTPS port 8788, HTTP port 8789).'
+            : 'Local Wi-Fi listeners stopped.',
+          tone: 'info',
+        });
+      }
+    } catch (err) {
+      setBanner({
+        text: err instanceof ApiError ? err.message : 'Unable to update Local Wi-Fi state.',
+        tone: 'error',
+      });
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleToggleLanHttps = async (httpsEnabled: boolean) => {
+    setActionBusy('lan-https');
+    setBanner(null);
+    try {
+      const next = await configureLan({ https_enabled: httpsEnabled });
+      applyLanUpdate(next);
+      if (next.error) {
+        setBanner({ text: next.error, tone: 'error' });
+      }
+    } catch (err) {
+      setBanner({
+        text: err instanceof ApiError ? err.message : 'Unable to update Local HTTPS setting.',
+        tone: 'error',
+      });
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleRotateLanPin = async () => {
+    setActionBusy('lan-pin');
+    setBanner(null);
+    try {
+      const next = await rotateLanPin();
+      applyLanUpdate(next);
+      setBanner({
+        text: 'Rotated 6-digit PIN and signed out existing LAN sessions.',
+        tone: 'info',
+      });
+    } catch (err) {
+      setBanner({
+        text: err instanceof ApiError ? err.message : 'Unable to rotate PIN.',
+        tone: 'error',
+      });
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleOpenLanFirewall = async () => {
+    setActionBusy('lan-fw');
+    setBanner(null);
+    try {
+      const next = await openLanFirewall();
+      applyLanUpdate(next);
+      setBanner({
+        text: 'Firewall updated for ports 8788 and 8789.',
+        tone: 'info',
+      });
+    } catch (err) {
+      setBanner({
+        text: err instanceof ApiError ? err.message : 'Unable to open firewall ports.',
+        tone: 'error',
+      });
+    } finally {
+      setActionBusy(null);
     }
   };
 
@@ -328,7 +461,7 @@ export default function App() {
       const info = await startScreenShare({ mute_host_audio: shareMuteHost });
       setStatusData((prev) => (prev ? { ...prev, screen_share: info } : prev));
       setBanner({
-        text: 'View-only screen share is live. Share the watch link with anyone on your Tailscale.',
+        text: 'View-only screen share is live. Share the watch link with anyone on your Tailscale or Local Wi-Fi.',
         tone: 'info',
       });
     } catch (err) {
@@ -485,9 +618,11 @@ export default function App() {
 
   // Dedicated Discord-style read-only viewer landing screen when opened with ?watch=<token>.
   if (urlWatchToken) {
-    const shareHost = statusData?.hostname ?? 'Host Computer';
-    const shareCount = statusData?.screen_share.viewer_count ?? 0;
-    const isLive = Boolean(statusData?.screen_share.active);
+    const shareHost = statusData?.hostname ?? publicShareInfo?.hostname ?? 'Host Computer';
+    const shareCount = statusData?.screen_share.viewer_count ?? publicShareInfo?.viewer_count ?? 0;
+    const isLive = Boolean(statusData?.screen_share.active ?? publicShareInfo?.active);
+    const shareHostMuted =
+      statusData?.screen_share.mute_host_audio ?? publicShareInfo?.mute_host_audio;
     return (
       <div className="app-bg safe-pt safe-pb flex min-h-dvh flex-col items-center justify-center text-zinc-100">
         <div className="safe-px w-full max-w-md py-8">
@@ -520,7 +655,8 @@ export default function App() {
               {shareHost}
             </h1>
             <p className="mt-2 text-xs leading-relaxed text-zinc-400">
-              Shared over Tailscale with audio passthrough and zero mouse or keyboard control.
+              Shared with audio passthrough and zero mouse or keyboard control
+              {shareHostMuted ? ' (host speakers muted)' : ''}.
             </p>
 
             <button
@@ -538,6 +674,20 @@ export default function App() {
           </div>
         </div>
       </div>
+    );
+  }
+
+  // LAN PIN / QR authentication gate (never shown on 127.0.0.1 or Tailscale Serve).
+  if (lanAuthRequired || urlLanAuthToken) {
+    return (
+      <LanAuthGate
+        initialToken={urlLanAuthToken}
+        onAuthenticated={() => {
+          setUrlLanAuthToken(null);
+          setLanAuthRequired(false);
+          void loadStatus(true);
+        }}
+      />
     );
   }
 
@@ -561,8 +711,31 @@ export default function App() {
   const hostName = statusData?.hostname ?? 'Bazzite Host';
   const tsHostname = statusData?.tailscale.hostname ?? null;
   const webUrl = statusData?.tailscale.web_url ?? null;
+  const lan = statusData?.lan;
+  const preferredHttpsUrl =
+    typeof window !== 'undefined' &&
+    window.location.hostname !== '127.0.0.1' &&
+    window.location.hostname !== 'localhost' &&
+    !window.location.hostname.endsWith('.ts.net') &&
+    lan?.https_url
+      ? lan.https_url
+      : (webUrl ?? lan?.https_url ?? null);
   const isInsecureHttp =
-    typeof window !== 'undefined' && window.location.protocol === 'http:' && Boolean(webUrl);
+    typeof window !== 'undefined' &&
+    window.location.protocol === 'http:' &&
+    Boolean(preferredHttpsUrl);
+  const effectiveShareChannel: ShareChannel =
+    shareChannel ?? (!webUrl && lan?.enabled ? 'lan' : 'tailscale');
+  const effectiveLanScheme: LanScheme =
+    lanScheme === 'https' && lan?.https_enabled && lan?.https_url ? 'https' : 'http';
+  const activeLanUrl =
+    effectiveLanScheme === 'https'
+      ? (lan?.https_url ?? lan?.http_url ?? null)
+      : (lan?.http_url ?? lan?.https_url ?? null);
+  const activeLanQrUrl =
+    effectiveLanScheme === 'https'
+      ? (lan?.https_qr_url ?? lan?.https_url ?? lan?.http_qr_url ?? lan?.http_url ?? null)
+      : (lan?.http_qr_url ?? lan?.http_url ?? lan?.https_qr_url ?? lan?.https_url ?? null);
 
   const encoderBadge =
     gpu?.encoder === 'nvenc'
@@ -658,9 +831,9 @@ export default function App() {
 
           {/* Right actions */}
           <div className="flex items-center gap-2">
-            {isInsecureHttp && webUrl ? (
+            {isInsecureHttp && preferredHttpsUrl ? (
               <a
-                href={webUrl}
+                href={preferredHttpsUrl}
                 className="hidden items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-300 transition hover:bg-emerald-500/20 md:inline-flex"
               >
                 <Lock className="h-3.5 w-3.5" />
@@ -737,11 +910,11 @@ export default function App() {
         )}
 
         {/* Mobile HTTP -> HTTPS hint */}
-        {isInsecureHttp && webUrl && (
+        {isInsecureHttp && preferredHttpsUrl && (
           <div className="mx-auto mb-6 flex max-w-4xl items-center justify-between gap-3 rounded-xl border border-emerald-500/25 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-100 md:hidden">
             <span>Switch to HTTPS for best streaming.</span>
             <a
-              href={webUrl}
+              href={preferredHttpsUrl}
               className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1 font-semibold text-zinc-950"
             >
               Open
@@ -946,91 +1119,292 @@ export default function App() {
                   <Smartphone className="h-4 w-4 text-zinc-500" />
                 </div>
 
-                <div className="mt-6 flex flex-1 flex-col items-center justify-center">
-                  {webUrl ? (
-                    <>
-                      <div className="rounded-2xl bg-white p-3.5 shadow-md ring-1 ring-white/10">
-                        <QRCodeSVG
-                          value={webUrl}
-                          size={168}
-                          level="M"
-                          bgColor="#ffffff"
-                          fgColor="#09090b"
-                        />
-                      </div>
-
-                      <div className="mt-5 flex w-full items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-950/90 px-3 py-2">
-                        <code className="min-w-0 flex-1 truncate font-mono text-xs text-emerald-300">
-                          {webUrl}
-                        </code>
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyText(webUrl, 'url')}
-                          aria-label="Copy link"
-                          title="Copy link"
-                          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-300 transition hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-100"
-                        >
-                          {copiedUrl ? (
-                            <Check className="h-3.5 w-3.5 text-emerald-400" />
-                          ) : (
-                            <Copy className="h-3.5 w-3.5" />
-                          )}
-                        </button>
-                      </div>
-
-                      <div className="mt-3 flex w-full gap-2">
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyText(webUrl, 'url')}
-                          className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-800 px-3 py-2 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700"
-                        >
-                          {copiedUrl ? (
-                            <>
-                              <Check className="h-3.5 w-3.5 text-emerald-400" />
-                              Copied
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="h-3.5 w-3.5" />
-                              Copy Link
-                            </>
-                          )}
-                        </button>
-                        <a
-                          href={webUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-zinc-100 px-3 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-zinc-200"
-                        >
-                          Open
-                          <ArrowUpRight className="h-3.5 w-3.5" />
-                        </a>
-                      </div>
-                    </>
-                  ) : (
-                    <div className="flex w-full flex-col items-center gap-2 rounded-2xl border border-dashed border-zinc-700 bg-zinc-950/60 p-6 text-center text-xs text-zinc-400">
-                      <Lock className="h-5 w-5 text-zinc-500" />
-                      <p>Tailscale HTTPS address not detected yet.</p>
-                    </div>
-                  )}
+                <div className="mt-4 grid grid-cols-2 gap-1 rounded-xl border border-zinc-800 bg-zinc-950/70 p-1">
+                  <button
+                    type="button"
+                    onClick={() => setShareChannel('tailscale')}
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+                      effectiveShareChannel === 'tailscale'
+                        ? 'bg-zinc-800 text-zinc-100 shadow-sm'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    <Lock className="h-3 w-3" />
+                    <span>Tailscale</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShareChannel('lan')}
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+                      effectiveShareChannel === 'lan'
+                        ? 'bg-zinc-800 text-zinc-100 shadow-sm'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    <Wifi className="h-3 w-3" />
+                    <span>Local Wi-Fi</span>
+                  </button>
                 </div>
 
-                <ol className="mt-5 space-y-2 border-t border-zinc-800/80 pt-4 text-xs text-zinc-400">
-                  <li className="flex items-start gap-2">
-                    <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-zinc-800 text-[10px] font-semibold text-zinc-200">
-                      1
-                    </span>
-                    <span>
-                      Enable <span className="text-zinc-200">Tailscale</span> on your remote device.
-                    </span>
-                  </li>
-                  <li className="flex items-start gap-2">
-                    <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-zinc-800 text-[10px] font-semibold text-zinc-200">
-                      2
-                    </span>
-                    <span>Scan the QR code to open in your browser.</span>
-                  </li>
-                </ol>
+                {effectiveShareChannel === 'tailscale' ? (
+                  <>
+                    <div className="mt-5 flex flex-1 flex-col items-center justify-center">
+                      {webUrl ? (
+                        <>
+                          <div className="rounded-2xl bg-white p-3.5 shadow-md ring-1 ring-white/10">
+                            <QRCodeSVG
+                              value={webUrl}
+                              size={168}
+                              level="M"
+                              bgColor="#ffffff"
+                              fgColor="#09090b"
+                            />
+                          </div>
+
+                          <div className="mt-5 flex w-full items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-950/90 px-3 py-2">
+                            <code className="min-w-0 flex-1 truncate font-mono text-xs text-emerald-300">
+                              {webUrl}
+                            </code>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyText(webUrl, 'url')}
+                              aria-label="Copy link"
+                              title="Copy link"
+                              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-300 transition hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-100"
+                            >
+                              {copiedUrl ? (
+                                <Check className="h-3.5 w-3.5 text-emerald-400" />
+                              ) : (
+                                <Copy className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                          </div>
+
+                          <div className="mt-3 flex w-full gap-2">
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyText(webUrl, 'url')}
+                              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-800 px-3 py-2 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700"
+                            >
+                              {copiedUrl ? (
+                                <>
+                                  <Check className="h-3.5 w-3.5 text-emerald-400" />
+                                  Copied
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="h-3.5 w-3.5" />
+                                  Copy Link
+                                </>
+                              )}
+                            </button>
+                            <a
+                              href={webUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-zinc-100 px-3 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-zinc-200"
+                            >
+                              Open
+                              <ArrowUpRight className="h-3.5 w-3.5" />
+                            </a>
+                          </div>
+                        </>
+                      ) : (
+                        <div className="flex w-full flex-col items-center gap-2 rounded-2xl border border-dashed border-zinc-700 bg-zinc-950/60 p-6 text-center text-xs text-zinc-400">
+                          <Lock className="h-5 w-5 text-zinc-500" />
+                          <p>Tailscale HTTPS address not detected yet.</p>
+                          <button
+                            type="button"
+                            onClick={() => setShareChannel('lan')}
+                            className="mt-1 inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500/20"
+                          >
+                            <Wifi className="h-3 w-3" />
+                            Use Local Wi-Fi Instead
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    <ol className="mt-5 space-y-2 border-t border-zinc-800/80 pt-4 text-xs text-zinc-400">
+                      <li className="flex items-start gap-2">
+                        <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-zinc-800 text-[10px] font-semibold text-zinc-200">
+                          1
+                        </span>
+                        <span>
+                          Enable <span className="text-zinc-200">Tailscale</span> on your remote
+                          device.
+                        </span>
+                      </li>
+                      <li className="flex items-start gap-2">
+                        <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-zinc-800 text-[10px] font-semibold text-zinc-200">
+                          2
+                        </span>
+                        <span>Scan the QR code to open in your browser.</span>
+                      </li>
+                    </ol>
+                  </>
+                ) : (
+                  <div className="mt-5 flex flex-1 flex-col items-center justify-center gap-4">
+                    {!lan?.enabled ? (
+                      <div className="flex w-full flex-col items-center gap-3 rounded-2xl border border-dashed border-zinc-700 bg-zinc-950/60 p-6 text-center text-xs text-zinc-400">
+                        <Wifi className="h-6 w-6 text-emerald-400" />
+                        <p className="leading-relaxed">
+                          Stream over your home Wi-Fi or LAN without Tailscale. Protected by a
+                          6-digit PIN and optional Local HTTPS.
+                        </p>
+                        <button
+                          type="button"
+                          disabled={actionBusy !== null}
+                          onClick={() => void handleToggleLan(true)}
+                          className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-60"
+                        >
+                          {actionBusy === 'lan-toggle' ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Wifi className="h-3.5 w-3.5" />
+                          )}
+                          Enable Local Wi-Fi Mode
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        {lan.https_enabled && lan.https_url && lan.http_url && (
+                          <div className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950/80 p-0.5 text-[11px]">
+                            <button
+                              type="button"
+                              onClick={() => setLanScheme('https')}
+                              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
+                                effectiveLanScheme === 'https'
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : 'text-zinc-400 hover:text-zinc-200'
+                              }`}
+                            >
+                              <Lock className="h-2.5 w-2.5" />
+                              HTTPS (8788)
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setLanScheme('http')}
+                              className={`rounded-md px-2.5 py-1 font-medium transition ${
+                                effectiveLanScheme === 'http'
+                                  ? 'bg-zinc-800 text-zinc-100'
+                                  : 'text-zinc-400 hover:text-zinc-200'
+                              }`}
+                            >
+                              HTTP (8789)
+                            </button>
+                          </div>
+                        )}
+
+                        {activeLanQrUrl && (
+                          <div className="rounded-2xl bg-white p-3.5 shadow-md ring-1 ring-white/10">
+                            <QRCodeSVG
+                              value={activeLanQrUrl}
+                              size={160}
+                              level="M"
+                              bgColor="#ffffff"
+                              fgColor="#09090b"
+                            />
+                          </div>
+                        )}
+
+                        {activeLanUrl && (
+                          <div className="flex w-full items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-950/90 px-3 py-2">
+                            <code className="min-w-0 flex-1 truncate font-mono text-xs text-emerald-300">
+                              {activeLanUrl}
+                            </code>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyText(activeLanUrl, 'url')}
+                              aria-label="Copy LAN URL"
+                              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-300 transition hover:bg-zinc-800"
+                            >
+                              {copiedUrl ? (
+                                <Check className="h-3.5 w-3.5 text-emerald-400" />
+                              ) : (
+                                <Copy className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                          </div>
+                        )}
+
+                        {lan.pin && (
+                          <div className="flex w-full items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-950/70 px-3 py-2">
+                            <div>
+                              <span className="block text-[10px] uppercase tracking-wider text-zinc-500">
+                                Access PIN
+                              </span>
+                              <span className="font-mono text-base font-semibold tracking-[0.25em] text-zinc-100">
+                                {lan.pin}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyText(lan.pin!, 'pin')}
+                                className="inline-flex h-7 items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2 text-[11px] text-zinc-300 hover:bg-zinc-800"
+                              >
+                                {copiedPin ? (
+                                  <Check className="h-3 w-3 text-emerald-400" />
+                                ) : (
+                                  <Copy className="h-3 w-3" />
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={actionBusy !== null}
+                                onClick={() => void handleRotateLanPin()}
+                                title="Rotate PIN & sign out existing LAN devices"
+                                className="inline-flex h-7 items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2 text-[11px] text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+                              >
+                                {actionBusy === 'lan-pin' ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <RotateCw className="h-3 w-3" />
+                                )}
+                                Rotate
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="w-full space-y-2">
+                          {lan.ca_available && (
+                            <a
+                              href="/api/v1/lan/ca.crt"
+                              className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-950/70 px-3 py-2 text-[11px] font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100"
+                            >
+                              <Download className="h-3.5 w-3.5 text-emerald-400" />
+                              Download HTTPS Certificate (.crt)
+                            </a>
+                          )}
+
+                          {lan.firewall_needs_action && (
+                            <button
+                              type="button"
+                              disabled={actionBusy !== null}
+                              onClick={() => void handleOpenLanFirewall()}
+                              className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/15 px-3 py-2 text-[11px] font-semibold text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-50"
+                            >
+                              {actionBusy === 'lan-fw' ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <ShieldCheck className="h-3.5 w-3.5" />
+                              )}
+                              Allow Ports 8788 &amp; 8789 on Firewall
+                            </button>
+                          )}
+
+                          <p className="text-[11px] leading-relaxed text-zinc-500">
+                            <span className="text-zinc-400">HTTPS trust tip:</span> on iPhone,
+                            install the profile then enable it in{' '}
+                            <em>Settings → General → About → Certificate Trust Settings</em>.
+                          </p>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
               </section>
 
               {/* Right column: System Status + Controls */}
@@ -1066,6 +1440,48 @@ export default function App() {
                             ) : (
                               <Copy className="h-3 w-3" />
                             )}
+                          </button>
+                        )}
+                      </dd>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-4 py-3">
+                      <dt className="shrink-0 whitespace-nowrap text-zinc-400">Local Network</dt>
+                      <dd className="flex flex-wrap items-center justify-end gap-2">
+                        <span
+                          className={`inline-flex items-center gap-1 font-mono text-[11px] ${
+                            lan?.enabled ? 'text-emerald-300' : 'text-zinc-500'
+                          }`}
+                        >
+                          {lan?.enabled
+                            ? `${lan.https_active ? 'HTTPS' : 'HTTP'} · ${lan.ipv4 ?? lan.mdns_hostname ?? 'LAN'}`
+                            : 'Off'}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={actionBusy !== null}
+                          onClick={() => void handleToggleLan(!lan?.enabled)}
+                          className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition disabled:opacity-50 ${
+                            lan?.enabled
+                              ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/35'
+                              : 'bg-zinc-800 text-zinc-300 ring-1 ring-zinc-700 hover:bg-zinc-700'
+                          }`}
+                        >
+                          {lan?.enabled ? 'On' : 'Off'}
+                        </button>
+                        {lan?.enabled && (
+                          <button
+                            type="button"
+                            disabled={actionBusy !== null}
+                            onClick={() => void handleToggleLanHttps(!lan.https_enabled)}
+                            title="Toggle Local HTTPS (port 8788)"
+                            className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition disabled:opacity-50 ${
+                              lan.https_enabled
+                                ? 'bg-zinc-800 text-emerald-300 ring-1 ring-emerald-500/30'
+                                : 'bg-zinc-800 text-zinc-400 ring-1 ring-zinc-700 hover:bg-zinc-700'
+                            }`}
+                          >
+                            {lan.https_enabled ? 'HTTPS On' : 'HTTPS Off'}
                           </button>
                         )}
                       </dd>
@@ -1141,8 +1557,8 @@ export default function App() {
                         )}
                       </div>
                       <p className="mt-0.5 text-xs text-zinc-400">
-                        Share your screen with audio to multiple Tailscale viewers — no mouse or
-                        keyboard control.
+                        Share your screen with audio to multiple Tailscale or Local Wi-Fi viewers —
+                        no mouse or keyboard control.
                       </p>
                     </div>
                     <Users className="h-4 w-4 shrink-0 text-zinc-500" />
@@ -1151,8 +1567,14 @@ export default function App() {
                   {statusData?.screen_share.active && statusData.screen_share.token ? (
                     <div className="mt-5 space-y-4">
                       {(() => {
+                        const tsShareUrl = statusData.screen_share.watch_url;
+                        const lanShareUrl = statusData.screen_share.lan_watch_url;
+                        const effectiveWatchCh: ShareChannel =
+                          watchChannel ?? (!tsShareUrl && lanShareUrl ? 'lan' : 'tailscale');
                         const shareUrl =
-                          statusData.screen_share.watch_url ??
+                          (effectiveWatchCh === 'lan' ? lanShareUrl : tsShareUrl) ??
+                          tsShareUrl ??
+                          lanShareUrl ??
                           `${window.location.origin}/?watch=${encodeURIComponent(
                             statusData.screen_share.token,
                           )}`;
@@ -1168,6 +1590,32 @@ export default function App() {
                               />
                             </div>
                             <div className="min-w-0 flex-1 space-y-2.5 text-xs">
+                              {tsShareUrl && lanShareUrl && (
+                                <div className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950/70 p-0.5 text-[11px]">
+                                  <button
+                                    type="button"
+                                    onClick={() => setWatchChannel('tailscale')}
+                                    className={`rounded-md px-2 py-0.5 font-medium transition ${
+                                      effectiveWatchCh === 'tailscale'
+                                        ? 'bg-zinc-800 text-zinc-100'
+                                        : 'text-zinc-400 hover:text-zinc-200'
+                                    }`}
+                                  >
+                                    Tailscale
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setWatchChannel('lan')}
+                                    className={`rounded-md px-2 py-0.5 font-medium transition ${
+                                      effectiveWatchCh === 'lan'
+                                        ? 'bg-zinc-800 text-zinc-100'
+                                        : 'text-zinc-400 hover:text-zinc-200'
+                                    }`}
+                                  >
+                                    Local Wi-Fi
+                                  </button>
+                                </div>
+                              )}
                               <div className="flex items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-950/90 px-3 py-2">
                                 <code className="min-w-0 flex-1 truncate font-mono text-[11px] text-amber-300">
                                   {shareUrl}

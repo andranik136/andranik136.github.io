@@ -13,17 +13,21 @@ import {
   RefreshCw,
   ShieldCheck,
   Smartphone,
+  Wifi,
 } from 'lucide-react';
 import {
   ApiError,
   authorizePortal,
+  configureLan,
   fetchSetupState,
   grantTailscaleOperator,
+  openLanFirewall,
   setupTailscale,
 } from '../api';
-import type { SetupStateResponse } from '../types';
+import type { LanInfo, SetupStateResponse } from '../types';
 
 type WizardStep = 1 | 2;
+type ConnectionMode = 'tailscale' | 'lan';
 
 interface OnboardingWizardProps {
   initialState: SetupStateResponse;
@@ -81,7 +85,48 @@ function StatusRow({
   );
 }
 
-function DeviceSetupCard() {
+function DeviceSetupCard({ mode }: { mode: ConnectionMode }) {
+  if (mode === 'lan') {
+    return (
+      <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-4">
+        <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
+          <Wifi className="h-4 w-4 text-emerald-400" />
+          <span>Connect Devices on Your Local Wi-Fi</span>
+        </div>
+        <ol className="mt-3 space-y-2.5 text-xs leading-relaxed text-zinc-400">
+          <li className="flex gap-2.5">
+            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-zinc-700 bg-zinc-900 text-[10px] font-semibold text-zinc-300">
+              1
+            </span>
+            <span>
+              Connect your phone, tablet, or laptop to the{' '}
+              <strong className="text-zinc-200">same Wi-Fi / LAN</strong> as this PC. No Tailscale
+              app or account required.
+            </span>
+          </li>
+          <li className="flex gap-2.5">
+            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-zinc-700 bg-zinc-900 text-[10px] font-semibold text-zinc-300">
+              2
+            </span>
+            <span>
+              Scan the <strong className="text-zinc-200">Local Wi-Fi QR code</strong> on the Host
+              tab (or open the LAN URL and enter the 6-digit PIN).
+            </span>
+          </li>
+          <li className="flex gap-2.5">
+            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-zinc-700 bg-zinc-900 text-[10px] font-semibold text-zinc-300">
+              3
+            </span>
+            <span>
+              For full <strong className="text-zinc-200">HTTPS, clipboard sync &amp; PWA</strong>,
+              download and trust the optional Local Certificate from the Host tab once.
+            </span>
+          </li>
+        </ol>
+      </div>
+    );
+  }
+
   return (
     <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-4">
       <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
@@ -147,9 +192,21 @@ export function OnboardingWizard({
   onSkip,
 }: OnboardingWizardProps) {
   const [setupState, setSetupState] = useState<SetupStateResponse>(initialState);
-  const [step, setStep] = useState<WizardStep>(() =>
-    initialState.tailscale_connected && initialState.tailscale_https_ready ? 2 : 1,
+  const [connMode, setConnMode] = useState<ConnectionMode>(() =>
+    initialState.lan_enabled && !initialState.tailscale_connected ? 'lan' : 'tailscale',
   );
+  const [step, setStep] = useState<WizardStep>(() =>
+    (initialState.tailscale_connected && initialState.tailscale_https_ready) ||
+    initialState.lan_enabled
+      ? 2
+      : 1,
+  );
+
+  // Step 1 — Local Wi-Fi (LAN)
+  const [lanBusy, setLanBusy] = useState(false);
+  const [lanFwBusy, setLanFwBusy] = useState(false);
+  const [lanInfo, setLanInfo] = useState<LanInfo | null>(null);
+  const [lanError, setLanError] = useState<string | null>(null);
 
   // Step 1 — Tailscale
   const [tsBusy, setTsBusy] = useState(false);
@@ -249,18 +306,57 @@ export function OnboardingWizard({
     }
   };
 
-  // Automatically check and load Tailscale once on first launch.
+  // Automatically check and load Tailscale once on first launch (only in Tailscale mode).
   useEffect(() => {
     if (autoCheckedRef.current) return;
     autoCheckedRef.current = true;
     if (
+      connMode === 'tailscale' &&
       step === 1 &&
       setupState.tailscale_installed &&
       (!setupState.tailscale_connected || !setupState.tailscale_https_ready)
     ) {
       void runTailscaleSetup(false);
     }
-  }, [step, setupState.tailscale_installed, setupState.tailscale_connected, setupState.tailscale_https_ready, runTailscaleSetup]);
+  }, [connMode, step, setupState.tailscale_installed, setupState.tailscale_connected, setupState.tailscale_https_ready, runTailscaleSetup]);
+
+  const handleEnableLan = async () => {
+    setLanBusy(true);
+    setLanError(null);
+    try {
+      const res = await configureLan({
+        enabled: true,
+        https_enabled: true,
+        prefer_lan_onboarding: true,
+      });
+      setLanInfo(res);
+      await refreshSetupState();
+      if (res.error) {
+        setLanError(res.error);
+      } else {
+        setStep(2);
+      }
+    } catch (err) {
+      setLanError(err instanceof ApiError ? err.message : 'Unable to enable Local Wi-Fi mode.');
+    } finally {
+      setLanBusy(false);
+    }
+  };
+
+  const handleOpenLanFirewall = async () => {
+    setLanFwBusy(true);
+    setLanError(null);
+    try {
+      const res = await openLanFirewall();
+      setLanInfo(res);
+    } catch (err) {
+      setLanError(
+        err instanceof ApiError ? err.message : 'Unable to open firewall ports.',
+      );
+    } finally {
+      setLanFwBusy(false);
+    }
+  };
 
   // Poll until the user finishes signing in or creating a Tailscale account.
   useEffect(() => {
@@ -299,7 +395,12 @@ export function OnboardingWizard({
     }
   };
 
-  const bookmarkUrl = setupState.tailscale_dns ? `https://${setupState.tailscale_dns}` : null;
+  const bookmarkUrl =
+    connMode === 'lan'
+      ? (lanInfo?.https_url ?? lanInfo?.http_url ?? setupState.lan_url)
+      : setupState.tailscale_dns
+        ? `https://${setupState.tailscale_dns}`
+        : setupState.lan_url;
 
   const handleCopyBookmark = async () => {
     if (!bookmarkUrl) return;
@@ -313,6 +414,15 @@ export function OnboardingWizard({
   };
 
   const tailscaleDone = setupState.tailscale_connected && setupState.tailscale_https_ready;
+  const networkDone = tailscaleDone || setupState.lan_enabled;
+  const dynamicSteps: Array<{ id: WizardStep; title: string; subtitle: string }> = [
+    {
+      id: 1,
+      title: connMode === 'lan' ? 'Local Wi-Fi' : 'Tailscale',
+      subtitle: connMode === 'lan' ? 'LAN HTTPS + PIN' : 'Private HTTPS',
+    },
+    STEPS[1],
+  ];
   const needsStartAction =
     setupState.tailscale_installed && (tsNeedsOperator || !setupState.tailscale_daemon_active);
 
@@ -343,11 +453,11 @@ export function OnboardingWizard({
 
         <main className="rounded-2xl border border-zinc-800 bg-zinc-900/80 p-6 shadow-2xl sm:p-7">
           <ol className="mb-7 grid grid-cols-2 gap-2" aria-label="Setup steps">
-            {STEPS.map((item) => {
+            {dynamicSteps.map((item) => {
               const isCurrent = step === item.id;
               const isCompleted =
-                (item.id === 1 && tailscaleDone) || (item.id === 2 && setupState.portal_ready);
-              const isDisabled = item.id === 2 && !tailscaleDone;
+                (item.id === 1 && networkDone) || (item.id === 2 && setupState.portal_ready);
+              const isDisabled = item.id === 2 && !networkDone;
 
               return (
                 <li key={item.id}>
@@ -398,6 +508,145 @@ export function OnboardingWizard({
 
           {step === 1 && (
             <section className="space-y-5">
+              {/* Mode Switcher: Tailscale vs Local Wi-Fi Only */}
+              <div className="grid grid-cols-2 gap-1.5 rounded-xl border border-zinc-800 bg-zinc-950/70 p-1">
+                <button
+                  type="button"
+                  onClick={() => setConnMode('tailscale')}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition ${
+                    connMode === 'tailscale'
+                      ? 'bg-zinc-800 text-zinc-100 shadow-sm'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  <Network className="h-3.5 w-3.5" />
+                  <span>Tailscale (Anywhere)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConnMode('lan')}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition ${
+                    connMode === 'lan'
+                      ? 'bg-zinc-800 text-zinc-100 shadow-sm'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  <Wifi className="h-3.5 w-3.5" />
+                  <span>Local Wi-Fi Only</span>
+                </button>
+              </div>
+
+              {connMode === 'lan' ? (
+                <>
+                  <div className="flex items-start gap-3">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-950 text-emerald-400">
+                      <Wifi className="h-5 w-5" />
+                    </div>
+                    <div>
+                      <h2 className="text-lg font-semibold tracking-tight text-zinc-100">
+                        Enable Local Wi-Fi (No Tailscale)
+                      </h2>
+                      <p className="mt-1 text-xs leading-relaxed text-zinc-400">
+                        Stream directly over your home Wi-Fi or LAN with a 6-digit access PIN, QR
+                        sign-in, and built-in Local HTTPS — no external account required.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-950/60 p-4 text-xs">
+                    <StatusRow
+                      label="Local network listeners"
+                      ok={Boolean(lanInfo?.enabled || setupState.lan_enabled)}
+                      okText="Active"
+                      offText="Disabled"
+                    />
+                    <StatusRow
+                      label="Local HTTPS (TLS)"
+                      ok={Boolean(lanInfo?.https_active || setupState.lan_https_ready)}
+                      okText="Ready (port 8788)"
+                      offText="Starts automatically"
+                    />
+                    {(lanInfo?.https_url || setupState.lan_url) && (
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        <span className="text-zinc-400">Local URL</span>
+                        <span className="truncate font-mono text-emerald-300">
+                          {lanInfo?.https_url ?? lanInfo?.http_url ?? setupState.lan_url}
+                        </span>
+                      </div>
+                    )}
+                    {lanInfo?.pin && (
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        <span className="text-zinc-400">Access PIN</span>
+                        <span className="font-mono text-sm font-semibold tracking-widest text-zinc-100">
+                          {lanInfo.pin}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+
+                  {lanError && (
+                    <div
+                      role="alert"
+                      className="flex items-start gap-2.5 rounded-xl border border-red-500/30 bg-red-500/10 p-3.5 text-xs text-red-200"
+                    >
+                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
+                      <p>{lanError}</p>
+                    </div>
+                  )}
+
+                  {lanInfo?.firewall_needs_action && (
+                    <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-100">
+                      <span>Open firewall ports 8788 &amp; 8789 for local devices.</span>
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenLanFirewall()}
+                        disabled={lanFwBusy}
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 font-semibold text-zinc-950 transition hover:bg-amber-300 disabled:opacity-60"
+                      >
+                        {lanFwBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                        Allow on Firewall
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleEnableLan()}
+                      disabled={lanBusy}
+                      className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-60"
+                    >
+                      {lanBusy ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                          Generating HTTPS cert…
+                        </>
+                      ) : (
+                        <>
+                          <Wifi className="h-4 w-4" />
+                          {setupState.lan_enabled
+                            ? 'Local Wi-Fi Enabled — Continue'
+                            : 'Enable Local Wi-Fi (HTTPS + HTTP)'}
+                        </>
+                      )}
+                    </button>
+
+                    {setupState.lan_enabled && (
+                      <button
+                        type="button"
+                        onClick={() => setStep(2)}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-800 px-4 py-2.5 text-sm font-medium text-zinc-100 hover:bg-zinc-700"
+                      >
+                        Next
+                        <ArrowRight className="h-4 w-4" />
+                      </button>
+                    )}
+                  </div>
+
+                  <DeviceSetupCard mode="lan" />
+                </>
+              ) : (
+                <>
               <div className="flex items-start gap-3">
                 <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-950 text-emerald-400">
                   <Network className="h-5 w-5" />
@@ -598,7 +847,9 @@ export function OnboardingWizard({
                 </div>
               )}
 
-              <DeviceSetupCard />
+              <DeviceSetupCard mode="tailscale" />
+                </>
+              )}
             </section>
           )}
 
@@ -704,7 +955,7 @@ export function OnboardingWizard({
                 </button>
               </div>
 
-              <DeviceSetupCard />
+              <DeviceSetupCard mode={connMode} />
             </section>
           )}
         </main>

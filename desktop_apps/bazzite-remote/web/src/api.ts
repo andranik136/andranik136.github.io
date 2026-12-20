@@ -4,9 +4,14 @@ import type {
   DisplayPresetRequest,
   DisplayPresetsResponse,
   HostAudioMuteRequest,
+  LanAuthResponse,
+  LanAuthStatusResponse,
+  LanConfigRequest,
+  LanInfo,
   PortalAuthorizeResponse,
   PowerAction,
   PowerResponse,
+  PublicShareResponse,
   ScreenShareInfo,
   ServiceRestartResponse,
   SessionSwitchResponse,
@@ -48,6 +53,7 @@ function extractErrorMessage(payload: ApiErrorPayload | null, fallback: string):
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
+    credentials: 'same-origin',
     ...init,
     headers: {
       Accept: 'application/json',
@@ -151,4 +157,46 @@ export function setHostAudioMute(payload: HostAudioMuteRequest): Promise<AudioIn
     method: 'POST',
     body: JSON.stringify(payload),
   });
+}
+
+export function configureLan(payload: LanConfigRequest): Promise<LanInfo> {
+  return requestJson<LanInfo>('/api/v1/lan/config', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function rotateLanPin(): Promise<LanInfo> {
+  return requestJson<LanInfo>('/api/v1/lan/pin/rotate', {
+    method: 'POST',
+  });
+}
+
+export function openLanFirewall(): Promise<LanInfo> {
+  return requestJson<LanInfo>('/api/v1/lan/firewall', {
+    method: 'POST',
+  });
+}
+
+export function fetchLanAuthStatus(signal?: AbortSignal): Promise<LanAuthStatusResponse> {
+  return requestJson<LanAuthStatusResponse>('/api/v1/lan/auth/status', { signal });
+}
+
+export function authenticateLanPin(pin: string): Promise<LanAuthResponse> {
+  return requestJson<LanAuthResponse>('/api/v1/lan/auth/pin', {
+    method: 'POST',
+    body: JSON.stringify({ pin }),
+  });
+}
+
+export function authenticateLanToken(token: string): Promise<LanAuthResponse> {
+  return requestJson<LanAuthResponse>('/api/v1/lan/auth/token', {
+    method: 'POST',
+    body: JSON.stringify({ token }),
+  });
+}
+
+export function fetchPublicShare(token: string, signal?: AbortSignal): Promise<PublicShareResponse> {
+  const qs = new URLSearchParams({ token }).toString();
+  return requestJson<PublicShareResponse>(`/api/v1/share/public?${qs}`, { signal });
 }
