@@ -18,7 +18,6 @@ import {
   Eye,
   Gamepad2,
   Info,
-  Laptop,
   Loader2,
   Lock,
   Monitor,
@@ -56,6 +55,7 @@ import {
 import { InfoView } from './components/InfoView';
 import { LanAuthGate } from './components/LanAuthGate';
 import { OnboardingWizard } from './components/OnboardingWizard';
+import { QualityDial } from './components/QualityDial';
 import { StreamViewer } from './components/StreamViewer';
 import type {
   LanInfo,
@@ -87,8 +87,11 @@ const FALLBACK_PROFILES: StreamProfile[] = [
     fps: 30,
     bitrate_kbps: 10000,
     bitrate_mbps: 10,
+    max_width: 1920,
+    max_height: 1080,
+    resolution_label: '1080p',
     is_default: false,
-    description: 'Low bandwidth and battery draw for cellular or everyday work.',
+    description: 'Capped at 1080p · 30 FPS for low bandwidth and battery draw.',
   },
   {
     id: 'standard',
@@ -96,8 +99,11 @@ const FALLBACK_PROFILES: StreamProfile[] = [
     fps: 60,
     bitrate_kbps: 25000,
     bitrate_mbps: 25,
+    max_width: 2560,
+    max_height: 1440,
+    resolution_label: '1440p',
     is_default: true,
-    description: 'Smooth 60 FPS balance of sharpness and responsiveness.',
+    description: 'Capped at 1440p · 60 FPS for crisp everyday streaming.',
   },
   {
     id: 'quality',
@@ -105,8 +111,11 @@ const FALLBACK_PROFILES: StreamProfile[] = [
     fps: 60,
     bitrate_kbps: 50000,
     bitrate_mbps: 50,
+    max_width: 3840,
+    max_height: 2160,
+    resolution_label: '4K',
     is_default: false,
-    description: 'Up to 60+ FPS (matches display refresh rate) at maximum bitrate.',
+    description: 'Up to 4K · 60+ FPS (matches display refresh rate) at maximum bitrate.',
   },
 ];
 
@@ -120,17 +129,6 @@ function loadSavedTier(): StreamProfileId {
     // Ignore storage errors.
   }
   return 'standard';
-}
-
-function formatTierFps(profile: StreamProfile): string {
-  if (profile.id === 'quality') {
-    return profile.fps > 60 ? `${profile.fps} FPS` : '60+ FPS';
-  }
-  return `${profile.fps} FPS`;
-}
-
-function formatTierBitrate(profile: StreamProfile): string {
-  return profile.id === 'quality' ? 'Max Mbps' : `${profile.bitrate_mbps} Mbps`;
 }
 
 const STATUS_POLL_INTERVAL_MS = 15_000;
@@ -753,39 +751,62 @@ export default function App() {
 
   return (
     <div className="app-bg min-h-dvh text-zinc-100">
+      {/* Tier-reactive ambient radial aura (opacity cross-fade only) */}
+      <div
+        aria-hidden="true"
+        className={`tier-aura tier-aura-performance ${
+          activeTab === 'remote' && activeProfile.id === 'performance' ? 'is-active' : ''
+        }`}
+      />
+      <div
+        aria-hidden="true"
+        className={`tier-aura tier-aura-standard ${
+          activeTab !== 'remote' || activeProfile.id === 'standard' ? 'is-active' : ''
+        }`}
+      />
+      <div
+        aria-hidden="true"
+        className={`tier-aura tier-aura-quality ${
+          activeTab === 'remote' && activeProfile.id === 'quality' ? 'is-active' : ''
+        }`}
+      />
+
       {/* Sticky full-width top navigation bar (extends cleanly under iOS Dynamic Island) */}
-      <header className="safe-pt sticky top-0 z-30 border-b border-zinc-800/80 bg-zinc-950/85 backdrop-blur-xl">
+      <header className="safe-pt sticky top-0 z-30 border-b border-zinc-800/80 bg-zinc-950/80 backdrop-blur-xl">
         <div className="safe-px mx-auto flex h-14 max-w-5xl items-center justify-between gap-2 sm:gap-3 sm:px-6">
-          {/* Brand */}
-          <div className="flex min-w-0 items-center gap-2.5">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 shadow-inner">
-              <Monitor className="h-4 w-4 text-emerald-400" />
-            </div>
-            <div className="hidden items-center gap-2 sm:flex">
-              <span className="truncate text-sm font-semibold tracking-tight text-zinc-100">
-                Remote Desktop
-              </span>
-              <span
-                title={loading ? 'Checking status' : hostOnline ? 'Host online' : 'Host offline'}
-                className={`h-2 w-2 rounded-full ${
-                  loading
-                    ? 'animate-pulse bg-zinc-500'
-                    : hostOnline
-                      ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.65)]'
-                      : 'bg-red-400'
-                }`}
-                aria-hidden="true"
-              />
-            </div>
+          {/* Host computer name */}
+          <div className="flex min-w-0 items-center gap-2">
+            <span
+              title={loading ? 'Checking status' : hostOnline ? 'Host online' : 'Host offline'}
+              className={`h-2 w-2 shrink-0 rounded-full ${
+                loading
+                  ? 'animate-pulse bg-zinc-500'
+                  : hostOnline
+                    ? 'status-pulse-ring bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.65)]'
+                    : 'bg-red-400'
+              }`}
+              aria-hidden="true"
+            />
+            <span className="truncate text-sm font-semibold tracking-tight text-zinc-100">
+              {hostName}
+            </span>
           </div>
 
-          {/* Centered top tab switcher: Remote / Host */}
+          {/* Centered top tab switcher with sliding pill thumb */}
           <div
             role="tablist"
             aria-label="View mode"
             onKeyDown={handleTabKeyDown}
-            className="flex items-center gap-1 rounded-xl border border-zinc-800/90 bg-zinc-900/90 p-1"
+            className="relative grid grid-cols-2 rounded-xl border border-zinc-800/90 bg-zinc-900/90 p-1"
           >
+            <span
+              aria-hidden="true"
+              className="segmented-thumb pointer-events-none absolute inset-y-1 left-1 w-[calc(50%-4px)] rounded-lg bg-zinc-800 shadow-sm after:absolute after:inset-x-3 after:bottom-0 after:border-b-2 after:border-emerald-400"
+              style={{
+                opacity: infoOpen ? 0 : 1,
+                transform: activeTab === 'host' ? 'translateX(100%)' : 'translateX(0)',
+              }}
+            />
             <button
               ref={remoteTabRef}
               id={remoteTabId}
@@ -797,9 +818,9 @@ export default function App() {
                 setInfoOpen(false);
                 setActiveTab('remote');
               }}
-              className={`relative inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition sm:px-3.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-500 ${
+              className={`relative z-10 inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors sm:px-3.5 ${
                 activeTab === 'remote' && !infoOpen
-                  ? 'bg-zinc-800 text-zinc-100 shadow-sm after:absolute after:inset-x-2.5 after:bottom-0 after:border-b-2 after:border-emerald-400 sm:after:inset-x-3'
+                  ? 'text-zinc-100'
                   : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
@@ -818,9 +839,9 @@ export default function App() {
                 setInfoOpen(false);
                 setActiveTab('host');
               }}
-              className={`relative inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition sm:px-3.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-500 ${
+              className={`relative z-10 inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors sm:px-3.5 ${
                 activeTab === 'host' && !infoOpen
-                  ? 'bg-zinc-800 text-zinc-100 shadow-sm after:absolute after:inset-x-2.5 after:bottom-0 after:border-b-2 after:border-emerald-400 sm:after:inset-x-3'
+                  ? 'text-zinc-100'
                   : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
@@ -849,20 +870,6 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setInfoOpen((prev) => !prev)}
-              aria-pressed={infoOpen}
-              className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition ${
-                infoOpen
-                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-                  : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-100'
-              }`}
-            >
-              <Info className="h-3.5 w-3.5" />
-              <span>Info</span>
-            </button>
-
-            <button
-              type="button"
               onClick={() => void loadStatus(false)}
               disabled={refreshing}
               aria-label="Refresh host status"
@@ -876,7 +883,7 @@ export default function App() {
       </header>
 
       {/* Main workspace */}
-      <main className="safe-px mx-auto max-w-5xl py-6 pb-[calc(env(safe-area-inset-bottom,0px)+2rem)] sm:px-6 sm:py-12">
+      <main className="safe-px relative z-10 mx-auto max-w-5xl py-6 pb-[calc(env(safe-area-inset-bottom,0px)+4rem)] sm:px-6 sm:py-10">
         {/* Global transient error / feedback banners */}
         {(fetchError || banner) && (
           <div className="mx-auto mb-6 max-w-4xl space-y-2.5">
@@ -940,110 +947,33 @@ export default function App() {
               aria-labelledby={remoteTabId}
               hidden={activeTab !== 'remote'}
             >
-          <div className="mx-auto max-w-2xl">
-            {/* Hero host header */}
-            <div className="mb-8 text-center">
-              <div className="inline-flex items-center gap-2 rounded-full border border-zinc-800 bg-zinc-900/80 px-3 py-1 text-xs text-zinc-300">
-                <span
-                  className={`h-2 w-2 rounded-full ${
-                    loading
-                      ? 'animate-pulse bg-zinc-500'
-                      : hostOnline
-                        ? 'bg-emerald-400'
-                        : 'bg-red-400'
-                  }`}
-                  aria-hidden="true"
-                />
-                <span className="font-medium text-zinc-100">
-                  {loading ? 'Connecting…' : hostOnline ? 'Online' : 'Offline'}
-                </span>
-                <span className="text-zinc-600">·</span>
-                <span>{sessionLabel}</span>
-                <span className="text-zinc-600">·</span>
-                <span className="font-mono text-[11px] text-zinc-400">{encoderBadge}</span>
-              </div>
-
-              <h1 className="mt-4 text-3xl font-semibold tracking-tight text-zinc-50 sm:text-4xl">
-                {hostName}
-              </h1>
-              <p className="mt-2 text-sm text-zinc-400">
-                Ready to stream — pick a quality tier and connect.
-              </p>
+          <div className="mx-auto max-w-lg pt-2 sm:pt-4">
+            {/* Interactive animated Quality Tier Rotary Dial */}
+            <div className="animate-fade-up">
+              <QualityDial
+                variant="hero"
+                profiles={profiles}
+                value={activeProfile.id}
+                onChange={setSelectedProfileId}
+              />
             </div>
 
-            {/* Single large Connect button */}
+            {/* Standalone large Connect button */}
             <button
               type="button"
               onClick={() => handleLaunchStream(activeProfile.id)}
-              className="group relative flex w-full items-center justify-between gap-3 rounded-2xl border border-emerald-500/45 bg-gradient-to-br from-emerald-500/20 via-emerald-500/10 to-zinc-900/95 p-5 text-left shadow-xl transition duration-200 hover:-translate-y-0.5 hover:border-emerald-400/70 hover:from-emerald-500/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400 sm:gap-4 sm:p-7"
+              className={`btn-tactile connect-shimmer animate-fade-up group mt-5 flex w-full items-center justify-center gap-2 rounded-2xl px-6 py-4 text-base font-semibold text-zinc-950 shadow-xl sm:py-5 sm:text-lg ${
+                activeProfile.id === 'quality'
+                  ? 'bg-sky-400 hover:bg-sky-300 shadow-sky-500/20'
+                  : activeProfile.id === 'performance'
+                    ? 'bg-amber-400 hover:bg-amber-300 shadow-amber-500/20'
+                    : 'bg-emerald-500 hover:bg-emerald-400 shadow-emerald-500/20'
+              }`}
+              style={{ animationDelay: '90ms' }}
             >
-              <div className="flex min-w-0 items-center gap-3 sm:gap-4">
-                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-emerald-500/35 bg-emerald-500/18 text-emerald-300 shadow-inner sm:h-14 sm:w-14">
-                  <Laptop className="h-5 w-5 sm:h-7 sm:w-7" />
-                </div>
-                <div className="min-w-0">
-                  <span className="block text-xl font-semibold tracking-tight text-zinc-50 sm:text-2xl">
-                    Connect
-                  </span>
-                  <span className="mt-0.5 block font-mono text-[11px] leading-snug tabular-nums text-emerald-200/90 sm:mt-1 sm:text-sm">
-                    {activeProfile.label} · {formatTierFps(activeProfile)} ·{' '}
-                    {formatTierBitrate(activeProfile)}
-                  </span>
-                </div>
-              </div>
-
-              <span className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-emerald-500 p-2.5 text-sm font-semibold text-zinc-950 shadow-md transition group-hover:bg-emerald-400 sm:px-4 sm:py-2.5">
-                <span className="hidden sm:inline">Launch</span>
-                <ArrowUpRight className="h-4 w-4 transition group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
-              </span>
+              <span>Connect</span>
+              <ArrowUpRight className="h-5 w-5 transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
             </button>
-
-            {/* 3-tier quality selector */}
-            <div
-              role="radiogroup"
-              aria-label="Stream quality tier"
-              className="mt-4 grid grid-cols-3 gap-2 sm:gap-3"
-            >
-              {profiles.map((tier) => {
-                const isSelected = tier.id === activeProfile.id;
-                return (
-                  <button
-                    key={tier.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={isSelected}
-                    onClick={() => setSelectedProfileId(tier.id)}
-                    className={`flex flex-col items-start rounded-2xl border p-3 text-left transition sm:p-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400 ${
-                      isSelected
-                        ? 'border-emerald-500/60 bg-emerald-500/12 text-zinc-50 shadow-md'
-                        : 'border-zinc-800 bg-zinc-900/75 text-zinc-300 hover:border-zinc-700 hover:bg-zinc-900'
-                    }`}
-                  >
-                    <div className="flex w-full items-center justify-between gap-1">
-                      <span
-                        className={`truncate text-xs font-semibold sm:text-sm ${
-                          isSelected ? 'text-zinc-50' : 'text-zinc-200'
-                        }`}
-                      >
-                        {tier.label}
-                      </span>
-                      <span
-                        className={`h-2 w-2 shrink-0 rounded-full transition ${
-                          isSelected ? 'bg-emerald-400' : 'bg-zinc-700'
-                        }`}
-                        aria-hidden="true"
-                      />
-                    </div>
-                    <div className="mt-2 space-y-0.5 font-mono text-[11px] leading-tight tabular-nums sm:text-xs">
-                      <span className={`block ${isSelected ? 'text-emerald-300' : 'text-zinc-400'}`}>
-                        {formatTierFps(tier)}
-                      </span>
-                      <span className="block text-zinc-400">{formatTierBitrate(tier)}</span>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
 
             {statusData?.screen_share.active && statusData.screen_share.token && (
               <button
@@ -1119,13 +1049,21 @@ export default function App() {
                   <Smartphone className="h-4 w-4 text-zinc-500" />
                 </div>
 
-                <div className="mt-4 grid grid-cols-2 gap-1 rounded-xl border border-zinc-800 bg-zinc-950/70 p-1">
+                <div className="relative mt-4 grid grid-cols-2 rounded-xl border border-zinc-800 bg-zinc-950/70 p-1">
+                  <span
+                    aria-hidden="true"
+                    className="segmented-thumb pointer-events-none absolute inset-y-1 left-1 w-[calc(50%-4px)] rounded-lg bg-zinc-800 shadow-sm"
+                    style={{
+                      transform:
+                        effectiveShareChannel === 'lan' ? 'translateX(100%)' : 'translateX(0)',
+                    }}
+                  />
                   <button
                     type="button"
                     onClick={() => setShareChannel('tailscale')}
-                    className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+                    className={`relative z-10 inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
                       effectiveShareChannel === 'tailscale'
-                        ? 'bg-zinc-800 text-zinc-100 shadow-sm'
+                        ? 'text-zinc-100'
                         : 'text-zinc-400 hover:text-zinc-200'
                     }`}
                   >
@@ -1135,9 +1073,9 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => setShareChannel('lan')}
-                    className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+                    className={`relative z-10 inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
                       effectiveShareChannel === 'lan'
-                        ? 'bg-zinc-800 text-zinc-100 shadow-sm'
+                        ? 'text-zinc-100'
                         : 'text-zinc-400 hover:text-zinc-200'
                     }`}
                   >
@@ -1804,6 +1742,27 @@ export default function App() {
           </>
         )}
       </main>
+
+      {/* Fixed bottom-right version + icon-only Info toggle */}
+      <div className="fixed right-[calc(env(safe-area-inset-right,0px)+1rem)] bottom-[calc(env(safe-area-inset-bottom,0px)+1rem)] z-30 flex items-center gap-2 sm:right-[calc(env(safe-area-inset-right,0px)+1.25rem)] sm:bottom-[calc(env(safe-area-inset-bottom,0px)+1.25rem)]">
+        <span className="select-none font-mono text-[11px] font-medium tracking-tight text-zinc-500">
+          v{__APP_VERSION__}
+        </span>
+        <button
+          type="button"
+          onClick={() => setInfoOpen((prev) => !prev)}
+          aria-label={infoOpen ? 'Close info' : 'About Remote Desktop'}
+          aria-pressed={infoOpen}
+          title={infoOpen ? 'Close info' : 'About Remote Desktop'}
+          className={`btn-tactile inline-flex h-8 w-8 items-center justify-center rounded-full border backdrop-blur-md transition ${
+            infoOpen
+              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+              : 'border-zinc-800/90 bg-zinc-900/85 text-zinc-400 hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-100'
+          }`}
+        >
+          <Info className="h-4 w-4" />
+        </button>
+      </div>
 
       {/* Native confirmation dialog for Sleep / Reboot */}
       <dialog

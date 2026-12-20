@@ -103,6 +103,7 @@ class DisplayManager:
         self._active_preset: DisplayPresetId | Literal["custom"] = "native"
         self._auto_restore = True
         self._max_hz_cache: tuple[float, int] = (0.0, 60)
+        self._outputs_cache: tuple[float, dict[str, Any] | None] = (0.0, None)
 
     def get_max_refresh_rate(self) -> int:
         """Return the active display's refresh rate (60..120 Hz), cached for 30s."""
@@ -429,6 +430,127 @@ class DisplayManager:
                 override_rotation=target["rotation"],
                 override_scale=target["scale"],
             )
+
+    def _get_kscreen_cached(self, ttl: float = 3.0) -> dict[str, Any] | None:
+        now = time.monotonic()
+        cached_at, cached_data = self._outputs_cache
+        if cached_at > 0.0 and (now - cached_at) < ttl:
+            return cached_data
+        data = self._run_kscreen_json()
+        self._outputs_cache = (now, data)
+        return data
+
+    def get_primary_output_hint(self) -> dict[str, int] | None:
+        """Return primary active output geometry `{x, y, width, height}` for portal stream selection."""
+        data = self._get_kscreen_cached(ttl=2.0)
+        if not data:
+            return None
+        primary = _pick_primary_output(data.get("outputs") or [])
+        if not primary:
+            return None
+        size = primary.get("size") or {}
+        pos = primary.get("pos") or {}
+        rotation = _rotation_name(primary.get("rotation"))
+        eff_w, eff_h = _effective_size(
+            int(size.get("width") or 0),
+            int(size.get("height") or 0),
+            rotation,
+        )
+        if eff_w <= 0 or eff_h <= 0:
+            return None
+        return {
+            "x": int(pos.get("x") or 0),
+            "y": int(pos.get("y") or 0),
+            "width": eff_w,
+            "height": eff_h,
+        }
+
+    def get_primary_monitor_crop(self, src_w: int, src_h: int) -> tuple[int, int, int, int]:
+        """Compute even pixel `(left, top, right, bottom)` crop margins to isolate the primary monitor.
+
+        Returns `(0, 0, 0, 0)` on single-monitor setups or when PipeWire is already delivering
+        only the primary display (guarding against double-cropping).
+        """
+        if src_w <= 2 or src_h <= 2:
+            return (0, 0, 0, 0)
+        data = self._get_kscreen_cached(ttl=3.0)
+        if not data:
+            return (0, 0, 0, 0)
+        active = [o for o in (data.get("outputs") or []) if o.get("connected") and o.get("enabled")]
+        if len(active) <= 1:
+            return (0, 0, 0, 0)
+        primary = _pick_primary_output(active)
+        if not primary:
+            return (0, 0, 0, 0)
+
+        rects: list[tuple[dict[str, Any], float, float, float, float, int, int]] = []
+        for out in active:
+            size = out.get("size") or {}
+            pos = out.get("pos") or {}
+            rotation = _rotation_name(out.get("rotation"))
+            eff_w, eff_h = _effective_size(
+                int(size.get("width") or 0),
+                int(size.get("height") or 0),
+                rotation,
+            )
+            if eff_w <= 0 or eff_h <= 0:
+                continue
+            scale = max(0.25, float(out.get("scale") or 1.0))
+            log_w = eff_w / scale
+            log_h = eff_h / scale
+            x = float(pos.get("x") or 0)
+            y = float(pos.get("y") or 0)
+            rects.append((out, x, y, log_w, log_h, eff_w, eff_h))
+
+        if len(rects) <= 1:
+            return (0, 0, 0, 0)
+
+        prim_entry = next((r for r in rects if r[0].get("id") == primary.get("id")), rects[0])
+        _, prim_x, prim_y, prim_log_w, prim_log_h, prim_eff_w, prim_eff_h = prim_entry
+
+        min_x = min(r[1] for r in rects)
+        min_y = min(r[2] for r in rects)
+        max_x = max(r[1] + r[3] for r in rects)
+        max_y = max(r[2] + r[4] for r in rects)
+        total_w = max_x - min_x
+        total_h = max_y - min_y
+        if total_w <= 0 or total_h <= 0:
+            return (0, 0, 0, 0)
+
+        # If the composite workspace spans more than the primary display, check whether the
+        # incoming PipeWire stream actually matches the single primary monitor (aspect + size)
+        # rather than the full multi-monitor workspace, so we never double-crop.
+        workspace_is_multi = total_w > prim_log_w * 1.12 or total_h > prim_log_h * 1.12
+        src_aspect = src_w / src_h
+        prim_aspect = prim_log_w / prim_log_h
+        ws_aspect = total_w / total_h
+        aspect_matches_primary = abs(src_aspect - prim_aspect) <= 0.08
+        aspect_matches_workspace = abs(src_aspect - ws_aspect) <= 0.08
+        size_matches_primary = (
+            abs(src_w - prim_eff_w) <= prim_eff_w * 0.08 and abs(src_h - prim_eff_h) <= prim_eff_h * 0.08
+        ) or (
+            abs(src_w - prim_log_w) <= prim_log_w * 0.08 and abs(src_h - prim_log_h) <= prim_log_h * 0.08
+        )
+        if workspace_is_multi and size_matches_primary and aspect_matches_primary and not (
+            aspect_matches_workspace and abs(src_w - total_w) <= total_w * 0.08
+        ):
+            return (0, 0, 0, 0)
+
+        norm_x = (prim_x - min_x) / total_w
+        norm_y = (prim_y - min_y) / total_h
+        norm_w = prim_log_w / total_w
+        norm_h = prim_log_h / total_h
+
+        left = max(0, int(round(norm_x * src_w)) & ~1)
+        top = max(0, int(round(norm_y * src_h)) & ~1)
+        view_w = max(2, min(src_w - left, int(round(norm_w * src_w)) & ~1))
+        view_h = max(2, min(src_h - top, int(round(norm_h * src_h)) & ~1))
+        right = max(0, (src_w - left - view_w) & ~1)
+        bottom = max(0, (src_h - top - view_h) & ~1)
+
+        if left + right >= src_w - 1 or top + bottom >= src_h - 1:
+            return (0, 0, 0, 0)
+        return (left, top, right, bottom)
 
     def restore_if_needed(self) -> bool:
         with self._lock:

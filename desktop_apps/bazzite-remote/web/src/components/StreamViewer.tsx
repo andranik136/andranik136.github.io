@@ -39,6 +39,7 @@ import {
   setHostAudioMute,
   switchSession,
 } from '../api';
+import { QualityDial } from './QualityDial';
 import type {
   DisplayPresetId,
   DisplayPresetsResponse,
@@ -65,6 +66,8 @@ interface LiveStats {
   mbps: number | null;
   rttMs: number | null;
   codec: string;
+  width: number | null;
+  height: number | null;
 }
 
 const AUTO_COLLAPSE_MS = 3200;
@@ -216,6 +219,8 @@ export function StreamViewer({
     mbps: null,
     rttMs: null,
     codec: 'H.264',
+    width: null,
+    height: null,
   });
 
   const [toolbarExpanded, setToolbarExpanded] = useState(true);
@@ -223,6 +228,8 @@ export function StreamViewer({
   const [touchMode, setTouchMode] = useState<TouchInteractionMode>('trackpad');
   const [trackpadPrefs, setTrackpadPrefs] = useState<TrackpadPrefs>(loadTrackpadPrefs);
   const [showPointerSettings, setShowPointerSettings] = useState(false);
+  const [showQualityDial, setShowQualityDial] = useState(false);
+  const [switchingProfile, setSwitchingProfile] = useState(false);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const [showStats, setShowStats] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -335,7 +342,6 @@ export function StreamViewer({
     }
   };
 
-const TIER_CYCLE_ORDER: StreamProfileId[] = ['performance', 'standard', 'quality'];
 const isQualityTier = profile.id === 'quality';
   const tierFpsLabel = isQualityTier
     ? profile.fps > 60
@@ -452,6 +458,22 @@ const isQualityTier = profile.id === 'quality';
         setStatusMessage(msg.message);
       } else if (msg.type === 'viewers' && typeof msg.count === 'number') {
         setViewerCount(msg.count);
+      } else if (msg.type === 'profile_applied' && typeof msg.profile === 'string') {
+        setSwitchingProfile(false);
+        const applied = profiles.find((p) => p.id === msg.profile);
+        if (applied) {
+          const fpsTxt =
+            applied.id === 'quality'
+              ? applied.fps > 60
+                ? `${applied.fps} FPS`
+                : '60+ FPS'
+              : `${applied.fps} FPS`;
+          const dimTxt =
+            typeof msg.width === 'number' && typeof msg.height === 'number'
+              ? `${msg.width}×${msg.height}`
+              : applied.resolution_label;
+          showToast(`${applied.label} active · ${dimTxt} · ${fpsTxt}`);
+        }
       } else if (msg.type === 'error' && typeof msg.message === 'string') {
         setConnectionState('error');
         setStatusMessage(msg.message);
@@ -554,7 +576,10 @@ const isQualityTier = profile.id === 'quality';
           }
         });
 
-        setLiveStats({ fps, mbps, rttMs, codec });
+        const videoEl = videoRef.current;
+        const width = videoEl && videoEl.videoWidth > 0 ? videoEl.videoWidth : null;
+        const height = videoEl && videoEl.videoHeight > 0 ? videoEl.videoHeight : null;
+        setLiveStats({ fps, mbps, rttMs, codec, width, height });
       });
     }, 1000);
 
@@ -570,12 +595,13 @@ const isQualityTier = profile.id === 'quality';
 
   const scheduleCollapse = useCallback(() => {
     clearHideTimer();
-    if (toolbarPinned || showPointerSettings) return;
+    if (toolbarPinned || showPointerSettings || showQualityDial) return;
     hideTimerRef.current = window.setTimeout(() => {
       setToolbarExpanded(false);
       setShowPointerSettings(false);
+      setShowQualityDial(false);
     }, AUTO_COLLAPSE_MS);
-  }, [clearHideTimer, toolbarPinned, showPointerSettings]);
+  }, [clearHideTimer, toolbarPinned, showPointerSettings, showQualityDial]);
 
   const revealToolbar = useCallback(() => {
     setToolbarExpanded(true);
@@ -1030,17 +1056,19 @@ const isQualityTier = profile.id === 'quality';
     }
   };
 
-  const handleToggleProfile = () => {
-    if (readOnly) return;
-    const idx = TIER_CYCLE_ORDER.indexOf(profile.id);
-    const targetId = TIER_CYCLE_ORDER[(idx + 1) % TIER_CYCLE_ORDER.length];
+  const handleSelectProfile = (targetId: StreamProfileId) => {
+    if (readOnly || targetId === profile.id) return;
     const nextProfile = profiles.find((item) => item.id === targetId);
     onProfileChange(targetId);
+    setSwitchingProfile(true);
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'profile', profile: targetId }));
+    } else {
+      setSwitchingProfile(false);
     }
-    revealToolbar();
+    window.setTimeout(() => setSwitchingProfile(false), 4500);
+    clearHideTimer();
     if (nextProfile) {
       const fpsText =
         nextProfile.id === 'quality'
@@ -1048,10 +1076,21 @@ const isQualityTier = profile.id === 'quality';
             ? `${nextProfile.fps} FPS`
             : '60+ FPS'
           : `${nextProfile.fps} FPS`;
-      const bitrateText =
-        nextProfile.id === 'quality' ? 'Max Mbps' : `${nextProfile.bitrate_mbps} Mbps`;
-      showToast(`${nextProfile.label} (${fpsText} · ${bitrateText})`);
+      showToast(`Switching to ${nextProfile.label} (${nextProfile.resolution_label} · ${fpsText})…`);
     }
+  };
+
+  const handleToggleProfile = () => {
+    if (readOnly) return;
+    setShowQualityDial((prev) => {
+      const next = !prev;
+      if (next) {
+        setShowPointerSettings(false);
+        clearHideTimer();
+        setToolbarExpanded(true);
+      }
+      return next;
+    });
   };
 
   const handleClipboardSync = async () => {
@@ -1180,7 +1219,7 @@ const isQualityTier = profile.id === 'quality';
         {toolbarExpanded ? (
           <nav
             aria-label="Stream controls"
-            className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-1 rounded-2xl border border-zinc-700/70 bg-zinc-900/95 px-2 py-1.5 shadow-2xl backdrop-blur-md sm:rounded-full"
+            className="animate-pop-in pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-1 rounded-2xl border border-zinc-700/70 bg-zinc-900/95 px-2 py-1.5 shadow-2xl backdrop-blur-md sm:rounded-full"
           >
             {readOnly ? (
               <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-300 ring-1 ring-amber-500/35">
@@ -1197,22 +1236,27 @@ const isQualityTier = profile.id === 'quality';
                 <button
                   type="button"
                   onClick={handleToggleProfile}
-                  title="Cycle quality tier: Performance (30 FPS) → Standard (60 FPS) → Quality (60+ FPS / Max)"
-                  className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition ${
+                  aria-expanded={showQualityDial}
+                  title="Open Stream Quality Dial"
+                  className={`btn-tactile inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium ${
                     profile.id === 'quality'
-                      ? 'bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/40 hover:bg-sky-500/30'
+                      ? 'bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/45 hover:bg-sky-500/30'
                       : profile.id === 'standard'
-                        ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40 hover:bg-emerald-500/30'
-                        : 'bg-zinc-800 text-zinc-100 ring-1 ring-zinc-700 hover:bg-zinc-700'
+                        ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/45 hover:bg-emerald-500/30'
+                        : 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/45 hover:bg-amber-500/30'
                   }`}
                 >
-                  {profile.id === 'quality' ? (
+                  {switchingProfile ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : profile.id === 'quality' ? (
                     <Sparkles className="h-3.5 w-3.5" />
                   ) : profile.id === 'standard' ? (
                     <Monitor className="h-3.5 w-3.5" />
                   ) : (
                     <Gauge className="h-3.5 w-3.5" />
                   )}
+                  <span>{profile.resolution_label}</span>
+                  <span className="opacity-50">·</span>
                   <span>{tierFpsLabel}</span>
                 </button>
 
@@ -1286,6 +1330,7 @@ const isQualityTier = profile.id === 'quality';
                     setShowPointerSettings((prev) => {
                       const next = !prev;
                       if (next) {
+                        setShowQualityDial(false);
                         clearHideTimer();
                         setToolbarExpanded(true);
                       }
@@ -1391,6 +1436,7 @@ const isQualityTier = profile.id === 'quality';
                 clearHideTimer();
                 setToolbarPinned(false);
                 setShowPointerSettings(false);
+                setShowQualityDial(false);
                 setToolbarExpanded(false);
               }}
               aria-label="Collapse toolbar"
@@ -1401,12 +1447,12 @@ const isQualityTier = profile.id === 'quality';
             </button>
           </nav>
         ) : (
-          <div className="pointer-events-auto flex items-center gap-2">
+          <div className="animate-pop-in pointer-events-auto flex items-center gap-2">
             <button
               type="button"
               onClick={revealToolbar}
               aria-label="Show stream controls"
-              className="inline-flex items-center gap-1.5 rounded-full border border-zinc-700/70 bg-zinc-900/90 px-3.5 py-1.5 text-xs font-medium text-zinc-200 shadow-lg backdrop-blur-md transition hover:bg-zinc-800 hover:text-zinc-50"
+              className="btn-tactile inline-flex items-center gap-1.5 rounded-full border border-zinc-700/70 bg-zinc-900/90 px-3.5 py-1.5 text-xs font-medium text-zinc-200 shadow-lg backdrop-blur-md hover:bg-zinc-800 hover:text-zinc-50"
             >
               <span
                 className={`h-1.5 w-1.5 rounded-full ${
@@ -1414,7 +1460,7 @@ const isQualityTier = profile.id === 'quality';
                     ? 'bg-sky-400'
                     : profile.id === 'standard'
                       ? 'bg-emerald-400'
-                      : 'bg-zinc-400'
+                      : 'bg-amber-400'
                 }`}
                 aria-hidden="true"
               />
@@ -1480,11 +1526,27 @@ const isQualityTier = profile.id === 'quality';
           </button>
         )}
 
+        {!readOnly && toolbarExpanded && showQualityDial && (
+          <div
+            role="dialog"
+            aria-label="Stream quality dial"
+            className="animate-pop-in pointer-events-auto w-full max-w-sm rounded-3xl border border-zinc-700/70 bg-zinc-900/95 p-4 shadow-2xl backdrop-blur-md"
+          >
+            <QualityDial
+              variant="compact"
+              profiles={profiles}
+              value={profile.id}
+              switching={switchingProfile}
+              onChange={handleSelectProfile}
+            />
+          </div>
+        )}
+
         {!readOnly && toolbarExpanded && showPointerSettings && (
           <div
             role="group"
             aria-label="Display, zoom, and trackpad settings"
-            className="pointer-events-auto max-h-[75dvh] w-full max-w-sm overflow-y-auto rounded-2xl border border-zinc-700/70 bg-zinc-900/95 p-3.5 shadow-2xl backdrop-blur-md"
+            className="animate-pop-in pointer-events-auto max-h-[75dvh] w-full max-w-sm overflow-y-auto rounded-2xl border border-zinc-700/70 bg-zinc-900/95 p-3.5 shadow-2xl backdrop-blur-md"
           >
             {/* Section 1: Host Screen Fit */}
             <div>
@@ -1694,6 +1756,14 @@ const isQualityTier = profile.id === 'quality';
             className="pointer-events-auto inline-flex items-center gap-2 rounded-full border border-zinc-800/80 bg-zinc-950/80 px-3 py-1 font-mono text-[11px] text-zinc-300 shadow backdrop-blur-md"
           >
             <span>{liveStats.fps ?? profile.fps} fps</span>
+            {liveStats.width && liveStats.height && (
+              <>
+                <span className="text-zinc-600">·</span>
+                <span>
+                  {liveStats.width}×{liveStats.height}
+                </span>
+              </>
+            )}
             <span className="text-zinc-600">·</span>
             <span>{liveStats.mbps !== null ? `${liveStats.mbps} Mbps` : tierBitrateLabel}</span>
             <span className="text-zinc-600">·</span>
@@ -1712,7 +1782,7 @@ const isQualityTier = profile.id === 'quality';
         {toast && (
           <div
             role="status"
-            className={`pointer-events-auto rounded-full border px-3 py-1 text-xs shadow-lg backdrop-blur-md ${
+            className={`animate-pop-in pointer-events-auto rounded-full border px-3 py-1 text-xs shadow-lg backdrop-blur-md ${
               toast.tone === 'error'
                 ? 'border-red-500/40 bg-red-950/85 text-red-200'
                 : 'border-zinc-700/70 bg-zinc-900/90 text-zinc-200'

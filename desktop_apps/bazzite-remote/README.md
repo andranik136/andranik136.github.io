@@ -6,13 +6,13 @@ Stream and control your **Bazzite Linux (KDE Wayland)** desktop from your phone,
 
 ## Option 1: AppImage Install (Recommended — Easiest)
 
-No terminal commands needed. Everything is bundled in a single file (`RemoteDesktop-1.4.0-x86_64.AppImage`).
+No terminal commands needed. Everything is bundled in a single file (`RemoteDesktop-1.5.0-x86_64.AppImage`).
 
-1. **Download** `RemoteDesktop-1.4.0-x86_64.AppImage`.
+1. **Download** `RemoteDesktop-1.5.0-x86_64.AppImage`.
 2. **Make it runnable** (pick either way):
-   - **Using AppImage Installer (easiest on Bazzite):** Drag and drop `RemoteDesktop-1.4.0-x86_64.AppImage` into AppImage Installer, click **Install**, then launch **Remote Desktop** from your KDE Application Launcher.
-   - **Directly in Dolphin:** Right-click `RemoteDesktop-1.4.0-x86_64.AppImage` → **Properties** → **Permissions** → check **Is executable** → click **OK** → double-click the file.
-     *(Or in a terminal: `chmod +x RemoteDesktop-1.4.0-x86_64.AppImage && ./RemoteDesktop-1.4.0-x86_64.AppImage`)*
+   - **Using AppImage Installer (easiest on Bazzite):** Drag and drop `RemoteDesktop-1.5.0-x86_64.AppImage` into AppImage Installer, click **Install**, then launch **Remote Desktop** from your KDE Application Launcher.
+   - **Directly in Dolphin:** Right-click `RemoteDesktop-1.5.0-x86_64.AppImage` → **Properties** → **Permissions** → check **Is executable** → click **OK** → double-click the file.
+     *(Or in a terminal: `chmod +x RemoteDesktop-1.5.0-x86_64.AppImage && ./RemoteDesktop-1.5.0-x86_64.AppImage`)*
 3. **Click _Install & Launch_** in the Remote Desktop setup window.
    - Installs everything in your home folder (`~/.local/share/bazzite-remote/`).
    - Adds a **Remote Desktop** icon to your KDE menu, Desktop, and system tray.
@@ -34,7 +34,7 @@ After installing, Remote Desktop opens its native window (connected to `http://1
 3. **Open on Your Phone, Tablet, or Laptop:**
    - Install and sign in to **Tailscale** on the other device using the same account.
    - On your PC's **Host** tab, scan the **QR code** with your phone camera.
-   - Tap **Connect** (pick **Performance** `30 FPS / 10 Mbps`, **Standard** `60 FPS / 25 Mbps`, or **Quality** `60+ FPS / Max Mbps`).
+   - Use the interactive **Quality Dial** to pick a tier (**Performance** `1080p / 30 FPS / 10 Mbps`, **Standard** `1440p / 60 FPS / 25 Mbps`, or **Quality** `4K / 60+ FPS / Max Mbps`) — then tap **Connect**. On multi-monitor setups, only the **primary display** is streamed.
    - Host audio automatically streams as **128 kbps Opus** while muting host speakers (toggleable in the Viewer settings or Host tab).
 4. **View-Only Screen Sharing (Multi-Viewer):**
    - On the **Host** tab, start **Screen Share (View Only)** to share a Tailscale watch link/QR code with multiple viewers who see video and audio with zero mouse/keyboard control.
@@ -71,7 +71,7 @@ cd remote-desktop
 | Cursor speed & acceleration | Tap top pill → **Sliders** icon (`0.5×`–`3.5×`, `On`/`Off`, saved automatically) |
 | Remote keyboard | Tap the **Keyboard** button next to the FPS pill |
 | Switch to Direct Touch | Tap top pill → **Trackpad / Direct** toggle |
-| Cycle quality tier | Tap the FPS pill to cycle **Performance (30 FPS)** → **Standard (60 FPS)** → **Quality (60+ FPS / Max)** |
+| Switch quality tier live | Tap the FPS/resolution pill to open the interactive **Quality Dial** (**Performance** `1080p · 30 FPS · 10 Mbps`, **Standard** `1440p · 60 FPS · 25 Mbps`, **Quality** `4K · 60+ FPS · Max Mbps`) without freezing the stream |
 
 ---
 
@@ -80,11 +80,11 @@ cd remote-desktop
 You can also run the AppImage from a terminal with flags:
 
 ```bash
-./RemoteDesktop-1.4.0-x86_64.AppImage --setup       # Open the installer / management GUI
-./RemoteDesktop-1.4.0-x86_64.AppImage --install     # Install or update directly in terminal
-./RemoteDesktop-1.4.0-x86_64.AppImage --open        # Start services and open the dashboard
-./RemoteDesktop-1.4.0-x86_64.AppImage --status      # Check service status & Tailscale URL
-./RemoteDesktop-1.4.0-x86_64.AppImage --uninstall   # Cleanly remove all user-space files & services
+./RemoteDesktop-1.5.0-x86_64.AppImage --setup       # Open the installer / management GUI
+./RemoteDesktop-1.5.0-x86_64.AppImage --install     # Install or update directly in terminal
+./RemoteDesktop-1.5.0-x86_64.AppImage --open        # Start services and open the dashboard
+./RemoteDesktop-1.5.0-x86_64.AppImage --status      # Check service status & Tailscale URL
+./RemoteDesktop-1.5.0-x86_64.AppImage --uninstall   # Cleanly remove all user-space files & services
 ```
 
 Or use standard `systemd --user` commands:
@@ -109,7 +109,7 @@ tailscale serve status
   1. Confirm both devices are signed into the **same Tailscale account**.
   2. Run `tailscale serve status` on the host — it should show `/` proxying to `http://127.0.0.1:8787`.
   3. If prompted for operator permission in the setup wizard, click **Grant Permission** (or run `sudo tailscale set --operator=$USER` once).
-- **Still stuck?** Open `./RemoteDesktop-1.4.0-x86_64.AppImage --setup` and expand **Installation Log**, or check `journalctl --user -u bazzite-remote-api.service -n 50`.
+- **Still stuck?** Open `./RemoteDesktop-1.5.0-x86_64.AppImage --setup` and expand **Installation Log**, or check `journalctl --user -u bazzite-remote-api.service -n 50`.
 
 ---
 

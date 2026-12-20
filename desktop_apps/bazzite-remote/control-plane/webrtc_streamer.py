@@ -76,6 +76,22 @@ def detect_gst_encoder() -> tuple[EncoderKind, str | None]:
     return "unknown", None
 
 
+def compute_capped_size(src_w: int, src_h: int, max_long: int, max_short: int) -> tuple[int, int]:
+    """Orientation-aware aspect-preserving resolution cap (never upscales, always even dims)."""
+    src_w = max(2, int(src_w))
+    src_h = max(2, int(src_h))
+    max_long = max(2, int(max_long))
+    max_short = max(2, int(max_short))
+    if src_w >= src_h:
+        limit_w, limit_h = max_long, max_short
+    else:
+        limit_w, limit_h = max_short, max_long
+    scale = min(1.0, limit_w / src_w, limit_h / src_h)
+    out_w = max(2, int(round(src_w * scale)) & ~1)
+    out_h = max(2, int(round(src_h * scale)) & ~1)
+    return out_w, out_h
+
+
 def _copy_i420_to_frame(raw: bytes, width: int, height: int) -> av.VideoFrame:
     """Copy a tightly packed GStreamer I420 buffer into an av.VideoFrame with stride safety."""
     frame = av.VideoFrame(width, height, "yuv420p")
@@ -116,27 +132,47 @@ class _PipeWireVideoTrack(VideoStreamTrack):
         encoder_kind: EncoderKind,
         loop: asyncio.AbstractEventLoop,
         on_error: Callable[[str], None],
-        on_resize: Callable[[int, int], None] | None = None,
+        source_width: int = 1920,
+        source_height: int = 1080,
+        max_width: int = 2560,
+        max_height: int = 1440,
+        crop_resolver: Callable[[int, int], tuple[int, int, int, int]] | None = None,
+        on_source_geometry: Callable[[int, int, int, int, int, int], None] | None = None,
     ) -> None:
         super().__init__()
         self._fd = pipewire_fd
         self._node_id = node_id
         self._fps = max(1, int(fps))
         self._bitrate_kbps = max(500, int(bitrate_kbps))
+        self._max_width = max(2, int(max_width))
+        self._max_height = max(2, int(max_height))
+        self._src_width = max(2, int(source_width))
+        self._src_height = max(2, int(source_height))
+        self._crop: tuple[int, int, int, int] = (0, 0, 0, 0)
+        self._crop_resolver = crop_resolver
+        self._on_source_geometry = on_source_geometry
+        self._has_crop_scale = (
+            Gst.ElementFactory.find("videocrop") is not None
+            and Gst.ElementFactory.find("videoscale") is not None
+        )
         self._requested_encoder: EncoderKind = encoder_kind
         self._effective_encoder: EncoderKind = "x264"
         self._encoded_mode = False
         self._loop = loop
         self._on_error = on_error
-        self._on_resize = on_resize
-        self._last_size: tuple[int, int] | None = None
+        self._out_size: tuple[int, int] = (self._src_width, self._src_height)
 
         self._pipeline: Gst.Pipeline | None = None
+        self._pwsrc: Gst.Element | None = None
+        self._crop_el: Gst.Element | None = None
         self._ratecaps: Gst.Element | None = None
         self._encoder_el: Gst.Element | None = None
         self._appsink: Gst.Element | None = None
         self._reader_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        self._pipe_lock = threading.Lock()
+        self._geom_lock = threading.Lock()
+        self._generation = 0
 
         self._frame_lock = threading.Lock()
         self._latest_frame: av.VideoFrame | None = None
@@ -154,16 +190,59 @@ class _PipeWireVideoTrack(VideoStreamTrack):
     def effective_encoder(self) -> EncoderKind:
         return self._effective_encoder
 
-    def _build_hw_pipeline_desc(self, kind: EncoderKind) -> str | None:
+    def _resolve_initial_geometry(self) -> tuple[tuple[int, int, int, int], tuple[int, int]]:
+        crop = (0, 0, 0, 0)
+        if self._has_crop_scale and self._crop_resolver is not None:
+            try:
+                crop = self._crop_resolver(self._src_width, self._src_height)
+            except Exception as exc:
+                logger.debug("Initial crop_resolver failed: %s", exc)
+                crop = (0, 0, 0, 0)
+        cl, ct, cr, cb = crop
+        view_w = max(2, self._src_width - cl - cr)
+        view_h = max(2, self._src_height - ct - cb)
+        out_w, out_h = compute_capped_size(view_w, view_h, self._max_width, self._max_height)
+        self._crop = crop
+        self._out_size = (out_w, out_h)
+        if self._on_source_geometry is not None:
+            try:
+                self._on_source_geometry(cl, ct, view_w, view_h, self._src_width, self._src_height)
+            except Exception:
+                pass
+        return crop, (out_w, out_h)
+
+    def _source_stage_desc(self, fmt: str, crop: tuple[int, int, int, int], out_size: tuple[int, int]) -> str:
+        cl, ct, cr, cb = crop
+        out_w, out_h = out_size
+        if self._has_crop_scale:
+            return (
+                f"pipewiresrc name=pwsrc fd={self._fd} path={self._node_id} do-timestamp=true keepalive-time=1000 "
+                f"! queue max-size-buffers=2 leaky=downstream "
+                f"! videocrop name=crop left={cl} right={cr} top={ct} bottom={cb} "
+                f"! videoscale name=scale method=1 "
+                f"! videoconvert ! videorate "
+                f"! capsfilter name=ratecaps caps=video/x-raw,format={fmt},width={out_w},height={out_h},pixel-aspect-ratio=1/1,framerate={self._fps}/1 "
+            )
+        return (
+            f"pipewiresrc name=pwsrc fd={self._fd} path={self._node_id} do-timestamp=true keepalive-time=1000 "
+            f"! queue max-size-buffers=2 leaky=downstream "
+            f"! videoconvert ! videorate "
+            f"! capsfilter name=ratecaps caps=video/x-raw,format={fmt},framerate={self._fps}/1 "
+        )
+
+    def _build_hw_pipeline_desc(
+        self,
+        kind: EncoderKind,
+        crop: tuple[int, int, int, int],
+        out_size: tuple[int, int],
+    ) -> str | None:
         if Gst.ElementFactory.find("h264parse") is None:
             return None
         gop = max(15, self._fps * 2)
+        src = self._source_stage_desc("NV12", crop, out_size)
         if kind == "nvenc" and Gst.ElementFactory.find("nvh264enc") is not None:
             return (
-                f"pipewiresrc fd={self._fd} path={self._node_id} do-timestamp=true keepalive-time=1000 "
-                f"! queue max-size-buffers=2 leaky=downstream "
-                f"! videoconvert ! videorate "
-                f"! capsfilter name=ratecaps caps=video/x-raw,format=NV12,framerate={self._fps}/1 "
+                f"{src}"
                 f"! nvh264enc name=enc zerolatency=true preset=p3 tune=ultra-low-latency "
                 f"rc-mode=cbr bitrate={self._bitrate_kbps} gop-size={gop} "
                 f"repeat-sequence-header=true aud=false "
@@ -173,10 +252,7 @@ class _PipeWireVideoTrack(VideoStreamTrack):
             )
         if kind == "vaapi" and Gst.ElementFactory.find("vah264enc") is not None:
             return (
-                f"pipewiresrc fd={self._fd} path={self._node_id} do-timestamp=true keepalive-time=1000 "
-                f"! queue max-size-buffers=2 leaky=downstream "
-                f"! videoconvert ! videorate "
-                f"! capsfilter name=ratecaps caps=video/x-raw,format=NV12,framerate={self._fps}/1 "
+                f"{src}"
                 f"! vah264enc name=enc bitrate={self._bitrate_kbps} key-int-max={gop} "
                 f"rate-control=cbr target-usage=6 "
                 f"! h264parse config-interval=-1 "
@@ -185,13 +261,115 @@ class _PipeWireVideoTrack(VideoStreamTrack):
             )
         return None
 
-    def _build_raw_pipeline_desc(self) -> str:
-        return (
-            f"pipewiresrc fd={self._fd} path={self._node_id} do-timestamp=true keepalive-time=1000 "
-            f"! queue max-size-buffers=2 leaky=downstream "
-            f"! videoconvert ! videorate "
-            f"! capsfilter name=ratecaps caps=video/x-raw,format=I420,framerate={self._fps}/1 "
-            f"! appsink name=sink max-buffers=2 drop=true sync=false emit-signals=false"
+    def _build_raw_pipeline_desc(
+        self,
+        crop: tuple[int, int, int, int],
+        out_size: tuple[int, int],
+    ) -> str:
+        src = self._source_stage_desc("I420", crop, out_size)
+        return f"{src}! appsink name=sink max-buffers=2 drop=true sync=false emit-signals=false"
+
+    def _on_pwsrc_event_probe(
+        self,
+        _pad: Gst.Pad,
+        info: Gst.PadProbeInfo,
+    ) -> Gst.PadProbeReturn:
+        event = info.get_event()
+        if event is None or event.type != Gst.EventType.CAPS:
+            return Gst.PadProbeReturn.OK
+        caps = event.parse_caps()
+        if caps is None or caps.get_size() < 1:
+            return Gst.PadProbeReturn.OK
+        struct = caps.get_structure(0)
+        ok_w, src_w = struct.get_int("width")
+        ok_h, src_h = struct.get_int("height")
+        if not ok_w or not ok_h or src_w <= 2 or src_h <= 2:
+            return Gst.PadProbeReturn.OK
+
+        # Immediately zero videocrop inline if margins exceed the new source size.
+        cl, ct, cr, cb = self._crop
+        crop_el = self._crop_el
+        if crop_el is not None and (cl + cr >= src_w - 1 or ct + cb >= src_h - 1):
+            try:
+                crop_el.set_property("left", 0)
+                crop_el.set_property("right", 0)
+                crop_el.set_property("top", 0)
+                crop_el.set_property("bottom", 0)
+            except Exception:
+                pass
+            self._crop = (0, 0, 0, 0)
+
+        if (src_w, src_h) != (self._src_width, self._src_height):
+            try:
+                self._loop.call_soon_threadsafe(
+                    lambda w=int(src_w), h=int(src_h): asyncio.create_task(self._apply_source_geometry(w, h))
+                )
+            except RuntimeError:
+                pass
+        return Gst.PadProbeReturn.OK
+
+    async def _apply_source_geometry(self, src_w: int, src_h: int) -> None:
+        if self._stop_event.is_set():
+            return
+        with self._geom_lock:
+            self._src_width = int(src_w)
+            self._src_height = int(src_h)
+            fps = self._fps
+            bitrate_kbps = self._bitrate_kbps
+            max_w = self._max_width
+            max_h = self._max_height
+        await asyncio.to_thread(self.reconfigure, fps, bitrate_kbps, max_w, max_h)
+
+    def _push_crop_and_ratecaps_unlocked(self) -> None:
+        cl, ct, cr, cb = self._crop
+        if cl + cr >= self._src_width - 1 or ct + cb >= self._src_height - 1:
+            cl = ct = cr = cb = 0
+            self._crop = (0, 0, 0, 0)
+        view_w = max(2, self._src_width - cl - cr)
+        view_h = max(2, self._src_height - ct - cb)
+        out_w, out_h = compute_capped_size(view_w, view_h, self._max_width, self._max_height)
+        self._out_size = (out_w, out_h)
+
+        crop_el = self._crop_el
+        if crop_el is not None and not self._stop_event.is_set():
+            try:
+                crop_el.set_property("left", cl)
+                crop_el.set_property("right", cr)
+                crop_el.set_property("top", ct)
+                crop_el.set_property("bottom", cb)
+            except Exception as exc:
+                logger.debug("Could not update videocrop margins: %s", exc)
+
+        caps_el = self._ratecaps
+        if caps_el is not None and not self._stop_event.is_set():
+            try:
+                fmt = "NV12" if self._encoded_mode else "I420"
+                if self._has_crop_scale:
+                    caps_str = (
+                        f"video/x-raw,format={fmt},width={out_w},height={out_h},"
+                        f"pixel-aspect-ratio=1/1,framerate={self._fps}/1"
+                    )
+                else:
+                    caps_str = f"video/x-raw,format={fmt},framerate={self._fps}/1"
+                caps_el.set_property("caps", Gst.Caps.from_string(caps_str))
+            except Exception as exc:
+                logger.debug("Could not update ratecaps: %s", exc)
+
+        if self._on_source_geometry is not None:
+            try:
+                self._on_source_geometry(cl, ct, view_w, view_h, self._src_width, self._src_height)
+            except Exception:
+                pass
+        logger.info(
+            "Stream geometry updated: src=%sx%s crop=%s view=%sx%s out=%sx%s @ %s fps",
+            self._src_width,
+            self._src_height,
+            self._crop,
+            view_w,
+            view_h,
+            out_w,
+            out_h,
+            self._fps,
         )
 
     def _try_launch(self, desc: str) -> Gst.Pipeline:
@@ -208,15 +386,54 @@ class _PipeWireVideoTrack(VideoStreamTrack):
             raise RuntimeError("Failed to start PipeWire capture pipeline (PLAYING failed).")
         return pipeline
 
-    def start(self) -> None:
+    def _clear_packet_queue(self) -> None:
+        while not self._packet_queue.empty():
+            try:
+                self._packet_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
+    def _build_and_start_pipeline_unlocked(self, reason: str = "start") -> tuple[int, int]:
+        crop, out_size = self._resolve_initial_geometry()
+        old_pipeline = self._pipeline
+        self._generation += 1
+        gen = self._generation
+
+        if old_pipeline is not None:
+            self._pipeline = None
+            self._pwsrc = None
+            self._crop_el = None
+            self._ratecaps = None
+            self._encoder_el = None
+            self._appsink = None
+            try:
+                old_pipeline.set_state(Gst.State.NULL)
+            except Exception as exc:
+                logger.debug("Error stopping previous capture pipeline: %s", exc)
+
+        # Flush stale P-frames so WebRTC resumes on a clean SPS+PPS+IDR keyframe.
+        try:
+            self._loop.call_soon_threadsafe(self._clear_packet_queue)
+        except RuntimeError:
+            pass
+        with self._frame_lock:
+            self._latest_frame = None
+
         pipeline: Gst.Pipeline | None = None
-        hw_desc = self._build_hw_pipeline_desc(self._requested_encoder)
+        hw_desc = self._build_hw_pipeline_desc(self._requested_encoder, crop, out_size)
         if hw_desc is not None:
             try:
                 logger.info(
-                    "Starting hardware %s H.264 PipeWire pipeline (node_id=%s, fps=%s, bitrate=%s kbps)",
+                    "%s hardware %s H.264 PipeWire pipeline (gen=%s, node_id=%s, src=%sx%s, crop=%s, out=%sx%s, fps=%s, bitrate=%s kbps)",
+                    "Starting" if reason == "start" else "Restarting",
                     self._requested_encoder.upper(),
+                    gen,
                     self._node_id,
+                    self._src_width,
+                    self._src_height,
+                    crop,
+                    out_size[0],
+                    out_size[1],
                     self._fps,
                     self._bitrate_kbps,
                 )
@@ -232,32 +449,72 @@ class _PipeWireVideoTrack(VideoStreamTrack):
                 pipeline = None
 
         if pipeline is None:
-            logger.info("Starting raw I420 PipeWire appsink pipeline (node_id=%s, fps=%s)", self._node_id, self._fps)
-            pipeline = self._try_launch(self._build_raw_pipeline_desc())
+            logger.info(
+                "%s raw I420 PipeWire appsink pipeline (gen=%s, node_id=%s, out=%sx%s, fps=%s)",
+                "Starting" if reason == "start" else "Restarting",
+                gen,
+                self._node_id,
+                out_size[0],
+                out_size[1],
+                self._fps,
+            )
+            pipeline = self._try_launch(self._build_raw_pipeline_desc(crop, out_size))
             self._encoded_mode = False
             self._effective_encoder = "x264"
 
+        appsink = pipeline.get_by_name("sink")
         self._pipeline = pipeline
+        self._pwsrc = pipeline.get_by_name("pwsrc")
+        self._crop_el = pipeline.get_by_name("crop")
         self._ratecaps = pipeline.get_by_name("ratecaps")
         self._encoder_el = pipeline.get_by_name("enc")
-        self._appsink = pipeline.get_by_name("sink")
+        self._appsink = appsink
 
-        self._stop_event.clear()
+        if self._pwsrc is not None and self._has_crop_scale:
+            src_pad = self._pwsrc.get_static_pad("src")
+            if src_pad is not None:
+                src_pad.add_probe(Gst.PadProbeType.EVENT_DOWNSTREAM, self._on_pwsrc_event_probe)
+
         self._reader_thread = threading.Thread(
             target=self._pull_loop,
-            name="bazzite-remote-pw-reader",
+            args=(gen, pipeline, appsink, self._encoded_mode),
+            name=f"bazzite-remote-pw-reader-{gen}",
             daemon=True,
         )
         self._reader_thread.start()
+        return out_size
+
+    def start(self) -> None:
+        with self._pipe_lock:
+            self._stop_event.clear()
+            self._build_and_start_pipeline_unlocked(reason="start")
+
+    def reconfigure(
+        self,
+        fps: int,
+        bitrate_kbps: int,
+        max_width: int,
+        max_height: int,
+    ) -> tuple[int, int]:
+        """Cleanly hot-swap the GStreamer capture/encoder pipeline for new profile parameters.
+
+        Mutating ratecaps/bitrate/gop-size in-place while pipewiresrc + nvh264enc is PLAYING
+        can stall the encoder; swapping pipelines guarantees a fresh IDR keyframe with zero freeze.
+        """
+        with self._pipe_lock:
+            if self._stop_event.is_set():
+                return self._out_size
+            with self._geom_lock:
+                self._fps = max(1, int(fps))
+                self._bitrate_kbps = max(500, int(bitrate_kbps))
+                self._max_width = max(2, int(max_width))
+                self._max_height = max(2, int(max_height))
+            return self._build_and_start_pipeline_unlocked(reason="reconfigure")
 
     def _enqueue_packet(self, packet: av.Packet) -> None:
         if self._packet_queue.full():
             # Drain stale P-frames on overflow and request an immediate IDR keyframe to recover cleanly.
-            while not self._packet_queue.empty():
-                try:
-                    self._packet_queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
+            self._clear_packet_queue()
             self.request_keyframe()
         try:
             self._packet_queue.put_nowait(packet)
@@ -265,17 +522,22 @@ class _PipeWireVideoTrack(VideoStreamTrack):
             pass
         self._frame_ready.set()
 
-    def _pull_loop(self) -> None:
-        appsink = self._appsink
-        pipeline = self._pipeline
-        bus = pipeline.get_bus() if pipeline is not None else None
+    def _pull_loop(
+        self,
+        gen: int,
+        pipeline: Gst.Pipeline,
+        appsink: Gst.Element | None,
+        encoded_mode: bool,
+    ) -> None:
+        bus = pipeline.get_bus()
         timeout_ns = 200 * Gst.MSECOND
-        encoded_mode = self._encoded_mode
 
-        while not self._stop_event.is_set() and appsink is not None:
+        while not self._stop_event.is_set() and self._generation == gen and appsink is not None:
             if bus is not None:
                 msg = bus.pop_filtered(Gst.MessageType.ERROR | Gst.MessageType.EOS)
                 if msg is not None:
+                    if self._generation != gen or self._stop_event.is_set():
+                        break
                     if msg.type == Gst.MessageType.ERROR:
                         err, debug = msg.parse_error()
                         logger.error("GStreamer capture error: %s (%s)", err.message, debug)
@@ -286,7 +548,7 @@ class _PipeWireVideoTrack(VideoStreamTrack):
                     break
 
             sample = appsink.emit("try-pull-sample", timeout_ns)
-            if sample is None:
+            if sample is None or self._generation != gen or self._stop_event.is_set():
                 continue
 
             caps = sample.get_caps()
@@ -297,13 +559,6 @@ class _PipeWireVideoTrack(VideoStreamTrack):
             struct = caps.get_structure(0)
             ok_w, width = struct.get_int("width")
             ok_h, height = struct.get_int("height")
-            if ok_w and ok_h and width > 0 and height > 0:
-                if self._on_resize is not None and self._last_size != (width, height):
-                    self._last_size = (width, height)
-                    try:
-                        self._on_resize(width, height)
-                    except Exception:
-                        pass
 
             mapped, map_info = buf.map(Gst.MapFlags.READ)
             if not mapped:
@@ -402,17 +657,16 @@ class _PipeWireVideoTrack(VideoStreamTrack):
             except Exception as exc:
                 logger.debug("Could not update hardware encoder bitrate: %s", exc)
 
+    def update_resolution_cap(self, max_width: int, max_height: int) -> None:
+        with self._geom_lock:
+            self._max_width = max(2, int(max_width))
+            self._max_height = max(2, int(max_height))
+            self._push_crop_and_ratecaps_unlocked()
+
     def update_fps(self, fps: int) -> None:
         self._fps = max(1, int(fps))
-        caps_el = self._ratecaps
-        if caps_el is not None and not self._stop_event.is_set():
-            try:
-                fmt = "NV12" if self._encoded_mode else "I420"
-                caps = Gst.Caps.from_string(f"video/x-raw,format={fmt},framerate={self._fps}/1")
-                caps_el.set_property("caps", caps)
-                logger.info("Updated PipeWire capture framerate to %s fps (%s)", self._fps, fmt)
-            except Exception as exc:
-                logger.debug("Could not update capture fps caps: %s", exc)
+        with self._geom_lock:
+            self._push_crop_and_ratecaps_unlocked()
         enc = self._encoder_el
         if enc is not None and self._encoded_mode and not self._stop_event.is_set():
             gop = max(15, self._fps * 2)
@@ -431,6 +685,8 @@ class _PipeWireVideoTrack(VideoStreamTrack):
         super().stop()
         pipeline = self._pipeline
         self._pipeline = None
+        self._pwsrc = None
+        self._crop_el = None
         self._ratecaps = None
         self._encoder_el = None
         self._appsink = None
@@ -670,6 +926,7 @@ class StreamHub:
         self._video_track: _PipeWireVideoTrack | None = None
         self._audio_track: _PipeWireAudioTrack | None = None
         self._peers: dict[str, PeerHandle] = {}
+        self._reconfig_lock = asyncio.Lock()
 
     @property
     def encoder_kind(self) -> EncoderKind:
@@ -708,7 +965,12 @@ class StreamHub:
         fps: int,
         bitrate_kbps: int,
         audio_device: str | None,
-        on_resize: Callable[[int, int], None] | None,
+        source_width: int = 1920,
+        source_height: int = 1080,
+        max_width: int = 2560,
+        max_height: int = 1440,
+        crop_resolver: Callable[[int, int], tuple[int, int, int, int]] | None = None,
+        on_source_geometry: Callable[[int, int, int, int, int, int], None] | None = None,
     ) -> None:
         loop = asyncio.get_running_loop()
         self._apply_h264_bitrate(bitrate_kbps)
@@ -725,7 +987,12 @@ class StreamHub:
                 encoder_kind=self._encoder_kind,
                 loop=loop,
                 on_error=lambda msg: self.broadcast_signal({"type": "error", "message": msg}),
-                on_resize=on_resize,
+                source_width=source_width,
+                source_height=source_height,
+                max_width=max_width,
+                max_height=max_height,
+                crop_resolver=crop_resolver,
+                on_source_geometry=on_source_geometry,
             )
             video.start()
             self._video_track = video
@@ -763,7 +1030,12 @@ class StreamHub:
         audio_device: str | None,
         on_signal: Callable[[dict[str, Any]], None],
         on_input: Callable[[dict[str, Any]], None] | None,
-        on_resize: Callable[[int, int], None] | None = None,
+        source_width: int = 1920,
+        source_height: int = 1080,
+        max_width: int = 2560,
+        max_height: int = 1440,
+        crop_resolver: Callable[[int, int], tuple[int, int, int, int]] | None = None,
+        on_source_geometry: Callable[[int, int, int, int, int, int], None] | None = None,
     ) -> PeerHandle:
         self._ensure_sources(
             pipewire_fd=pipewire_fd,
@@ -771,7 +1043,12 @@ class StreamHub:
             fps=fps,
             bitrate_kbps=bitrate_kbps,
             audio_device=audio_device,
-            on_resize=on_resize,
+            source_width=source_width,
+            source_height=source_height,
+            max_width=max_width,
+            max_height=max_height,
+            crop_resolver=crop_resolver,
+            on_source_geometry=on_source_geometry,
         )
         assert self._relay is not None and self._video_track is not None
 
@@ -869,13 +1146,31 @@ class StreamHub:
         except Exception as exc:
             logger.debug("Ignoring invalid ICE candidate: %s", exc)
 
-    def update_profile(self, fps: int, bitrate_kbps: int) -> None:
-        self._apply_h264_bitrate(bitrate_kbps)
-        if self._video_track is not None:
-            self._video_track.update_bitrate(bitrate_kbps)
-            self._video_track.update_fps(fps)
-            self._video_track.request_keyframe()
-        logger.info("Updated shared stream profile to %s fps / %s kbps", fps, bitrate_kbps)
+    async def update_profile(
+        self,
+        fps: int,
+        bitrate_kbps: int,
+        max_width: int = 2560,
+        max_height: int = 1440,
+    ) -> tuple[int, int] | None:
+        async with self._reconfig_lock:
+            self._apply_h264_bitrate(bitrate_kbps)
+            video = self._video_track
+            if video is None:
+                return None
+            out_size = await asyncio.to_thread(
+                video.reconfigure, fps, bitrate_kbps, max_width, max_height
+            )
+            logger.info(
+                "Updated shared stream profile to %sx%s cap (actual %sx%s) / %s fps / %s kbps",
+                max_width,
+                max_height,
+                out_size[0],
+                out_size[1],
+                fps,
+                bitrate_kbps,
+            )
+            return out_size
 
     def switch_audio_device(self, monitor_device: str | None) -> None:
         if self._audio_track is not None and monitor_device:

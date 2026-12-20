@@ -282,6 +282,10 @@ class PortalSession:
         self._node_id: int | None = None
         self._width: int = 1920
         self._height: int = 1080
+        self._crop_left: int = 0
+        self._crop_top: int = 0
+        self._view_width: int = 1920
+        self._view_height: int = 1080
         self._state: PortalState = "idle"
         self._last_error: str | None = None
         self._pressed_keycodes: set[int] = set()
@@ -405,7 +409,11 @@ class PortalSession:
             raise TimeoutError(result["error"])
         return int(result["code"]), dict(result["data"])
 
-    def ensure_session(self, timeout_sec: float = 90.0) -> tuple[int, int, int, int]:
+    def ensure_session(
+        self,
+        timeout_sec: float = 90.0,
+        primary_hint: dict[str, int] | None = None,
+    ) -> tuple[int, int, int, int]:
         """Ensure an active portal session exists and return (pipewire_fd, node_id, width, height)."""
         with self._lock:
             if self._state == "ready" and self._pipewire_fd is not None and self._node_id is not None:
@@ -514,7 +522,8 @@ class PortalSession:
             streams = data.get("streams") or []
             if not streams:
                 raise RuntimeError("Portal did not return any ScreenCast streams.")
-            node_id, props = streams[0]
+            chosen = self._pick_primary_stream(streams, primary_hint)
+            node_id, props = chosen
             node_id = int(node_id)
             width = 1920
             height = 1080
@@ -549,6 +558,10 @@ class PortalSession:
                 self._node_id = node_id
                 self._width = width
                 self._height = height
+                self._crop_left = 0
+                self._crop_top = 0
+                self._view_width = width
+                self._view_height = height
                 self._state = "ready"
                 self._last_error = None
 
@@ -567,26 +580,90 @@ class PortalSession:
                 self._last_error = str(exc)
             raise
 
+    @staticmethod
+    def _pick_primary_stream(
+        streams: list[Any],
+        primary_hint: dict[str, int] | None,
+    ) -> Any:
+        if len(streams) <= 1:
+            return streams[0]
+
+        def _extract_rect(item: Any) -> tuple[int, int, int, int]:
+            _, props = item
+            x = y = w = h = 0
+            if isinstance(props, dict):
+                pos = props.get("position")
+                if isinstance(pos, (tuple, list)) and len(pos) == 2:
+                    x, y = int(pos[0]), int(pos[1])
+                size = props.get("size")
+                if isinstance(size, (tuple, list)) and len(size) == 2:
+                    w, h = int(size[0]), int(size[1])
+            return x, y, w, h
+
+        if primary_hint:
+            hx = int(primary_hint.get("x", 0))
+            hy = int(primary_hint.get("y", 0))
+            hw = int(primary_hint.get("width", 0))
+            hh = int(primary_hint.get("height", 0))
+            best = min(
+                streams,
+                key=lambda item: (
+                    abs(_extract_rect(item)[0] - hx)
+                    + abs(_extract_rect(item)[1] - hy)
+                    + abs(_extract_rect(item)[2] - hw)
+                    + abs(_extract_rect(item)[3] - hh)
+                ),
+            )
+            return best
+
+        zero_origin = [item for item in streams if _extract_rect(item)[:2] == (0, 0)]
+        return zero_origin[0] if zero_origin else streams[0]
+
+    def set_pointer_region(
+        self,
+        crop_left: int,
+        crop_top: int,
+        view_width: int,
+        view_height: int,
+        stream_width: int,
+        stream_height: int,
+    ) -> None:
+        if stream_width <= 0 or stream_height <= 0 or view_width <= 0 or view_height <= 0:
+            return
+        with self._lock:
+            self._crop_left = max(0, int(crop_left))
+            self._crop_top = max(0, int(crop_top))
+            self._view_width = int(view_width)
+            self._view_height = int(view_height)
+            self._width = int(stream_width)
+            self._height = int(stream_height)
+
     def update_stream_size(self, width: int, height: int) -> None:
         if width <= 0 or height <= 0:
             return
         with self._lock:
-            if self._width != width or self._height != height:
+            if self._width != width or self._height != height or self._crop_left != 0 or self._crop_top != 0:
                 logger.info("Updated portal stream size: %sx%s -> %sx%s", self._width, self._height, width, height)
                 self._width = int(width)
                 self._height = int(height)
+                self._crop_left = 0
+                self._crop_top = 0
+                self._view_width = int(width)
+                self._view_height = int(height)
 
     def pointer_move_abs(self, nx: float, ny: float) -> None:
         with self._lock:
             bus = self._bus
             session = self._session_handle
             node_id = self._node_id
-            width = self._width
-            height = self._height
+            crop_left = self._crop_left
+            crop_top = self._crop_top
+            view_w = self._view_width
+            view_h = self._view_height
         if not bus or not session or node_id is None:
             return
-        x = max(0.0, min(1.0, float(nx))) * width
-        y = max(0.0, min(1.0, float(ny))) * height
+        x = crop_left + max(0.0, min(1.0, float(nx))) * view_w
+        y = crop_top + max(0.0, min(1.0, float(ny))) * view_h
         try:
             bus.call(
                 PORTAL_BUS_NAME,

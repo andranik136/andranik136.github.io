@@ -544,6 +544,9 @@ components:
         - fps
         - bitrate_kbps
         - bitrate_mbps
+        - max_width
+        - max_height
+        - resolution_label
         - is_default
         - description
       properties:
@@ -558,6 +561,12 @@ components:
           type: integer
         bitrate_mbps:
           type: integer
+        max_width:
+          type: integer
+        max_height:
+          type: integer
+        resolution_label:
+          type: string
         is_default:
           type: boolean
         description:

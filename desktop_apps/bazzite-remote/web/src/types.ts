@@ -31,6 +31,9 @@ export interface StreamProfile {
   fps: number;
   bitrate_kbps: number;
   bitrate_mbps: number;
+  max_width: number;
+  max_height: number;
+  resolution_label: string;
   is_default: boolean;
   description: string;
 }

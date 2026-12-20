@@ -138,6 +138,9 @@ class StreamProfile(BaseModel):
     fps: int
     bitrate_kbps: int
     bitrate_mbps: int
+    max_width: int
+    max_height: int
+    resolution_label: str
     is_default: bool = False
     description: str
 
@@ -378,8 +381,11 @@ def _default_profiles() -> list[StreamProfile]:
             fps=30,
             bitrate_kbps=10000,
             bitrate_mbps=10,
+            max_width=1920,
+            max_height=1080,
+            resolution_label="1080p",
             is_default=False,
-            description="Low bandwidth and battery draw for cellular or everyday work.",
+            description="Capped at 1080p · 30 FPS for low bandwidth and battery draw.",
         ),
         StreamProfile(
             id="standard",
@@ -387,8 +393,11 @@ def _default_profiles() -> list[StreamProfile]:
             fps=60,
             bitrate_kbps=25000,
             bitrate_mbps=25,
+            max_width=2560,
+            max_height=1440,
+            resolution_label="1440p",
             is_default=True,
-            description="Smooth 60 FPS balance of sharpness and responsiveness.",
+            description="Capped at 1440p · 60 FPS for crisp everyday streaming.",
         ),
         StreamProfile(
             id="quality",
@@ -396,18 +405,21 @@ def _default_profiles() -> list[StreamProfile]:
             fps=quality_fps,
             bitrate_kbps=50000,
             bitrate_mbps=50,
+            max_width=3840,
+            max_height=2160,
+            resolution_label="4K",
             is_default=False,
-            description="Up to 60+ FPS (matches display refresh rate) at maximum bitrate.",
+            description="Up to 4K · 60+ FPS (matches display refresh rate) at maximum bitrate.",
         ),
     ]
 
 
-def _profile_params(profile_id: str) -> tuple[int, int]:
+def _profile_params(profile_id: str) -> tuple[int, int, int, int]:
     if profile_id in ("performance", "desktop"):
-        return 30, 10000
+        return 30, 10000, 1920, 1080
     if profile_id == "quality":
-        return _display.get_max_refresh_rate(), 50000
-    return 60, 25000
+        return _display.get_max_refresh_rate(), 50000, 3840, 2160
+    return 60, 25000, 2560, 1440
 
 
 # ---------------------------------------------------------------------------
@@ -1562,7 +1574,7 @@ async def stream_websocket(websocket: WebSocket) -> None:
             return
     token = websocket.query_params.get("token", "")
     profile_id = websocket.query_params.get("profile", "standard")
-    fps, bitrate_kbps = _profile_params(profile_id)
+    fps, bitrate_kbps, max_width, max_height = _profile_params(profile_id)
     mute_param = websocket.query_params.get("mute_host")
     loop = asyncio.get_running_loop()
     peer_id = f"{mode}-{secrets.token_hex(6)}"
@@ -1589,7 +1601,10 @@ async def stream_websocket(websocket: WebSocket) -> None:
     joined = False
     try:
         await _safe_ws_send(websocket, {"type": "status", "message": "Requesting KDE screen sharing…"})
-        pw_fd, node_id, width, height = await asyncio.to_thread(_portal.ensure_session)
+        primary_hint = await asyncio.to_thread(_display.get_primary_output_hint)
+        pw_fd, node_id, width, height = await asyncio.to_thread(
+            _portal.ensure_session, 90.0, primary_hint
+        )
         await _safe_ws_send(
             websocket,
             {
@@ -1642,7 +1657,12 @@ async def stream_websocket(websocket: WebSocket) -> None:
                 audio_device=audio_device,
                 on_signal=_send_signal,
                 on_input=_handle_input if mode == "control" else None,
-                on_resize=_portal.update_stream_size,
+                source_width=width,
+                source_height=height,
+                max_width=max_width,
+                max_height=max_height,
+                crop_resolver=_display.get_primary_monitor_crop,
+                on_source_geometry=_portal.set_pointer_region,
             )
             joined = True
 
@@ -1667,8 +1687,19 @@ async def stream_websocket(websocket: WebSocket) -> None:
             elif mode == "control":
                 # Security boundary: ignore profile/input/clipboard from view-only peers.
                 if msg_type == "profile":
-                    new_fps, new_bitrate = _profile_params(str(msg.get("profile", "standard")))
-                    _hub.update_profile(new_fps, new_bitrate)
+                    target_profile = str(msg.get("profile", "standard"))
+                    new_fps, new_bitrate, new_max_w, new_max_h = _profile_params(target_profile)
+                    dims = await _hub.update_profile(new_fps, new_bitrate, new_max_w, new_max_h)
+                    await _safe_ws_send(
+                        websocket,
+                        {
+                            "type": "profile_applied",
+                            "profile": target_profile,
+                            "fps": new_fps,
+                            "width": dims[0] if dims else None,
+                            "height": dims[1] if dims else None,
+                        },
+                    )
                 elif msg_type == "input":
                     _portal.dispatch_input(msg)
                 elif msg_type == "clipboard" and isinstance(msg.get("text"), str):
