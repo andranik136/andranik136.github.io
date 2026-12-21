@@ -167,22 +167,26 @@ def _run_system_checks() -> list[tuple[str, str, str]]:
     else:
         checks.append(("Python 3 & venv", "Missing python3-venv package", "err"))
 
-    gst_ok = False
+    gst_missing: list[str] = []
     if shutil.which("gst-inspect-1.0"):
-        pipe_res = subprocess.run(
-            ["gst-inspect-1.0", "pipewiresrc"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        gst_ok = pipe_res.returncode == 0
-    if gst_ok:
+        for plugin in ("pipewiresrc", "videoconvert", "videorate", "appsink"):
+            res = subprocess.run(
+                ["gst-inspect-1.0", plugin],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if res.returncode != 0:
+                gst_missing.append(plugin)
+    else:
+        gst_missing.append("gstreamer1")
+    if not gst_missing:
         checks.append(("GStreamer & PipeWire", "Ready", "ok"))
     else:
-        checks.append(("GStreamer & PipeWire", "pipewiresrc plugin missing", "warn"))
+        checks.append(("GStreamer & PipeWire", f"Missing: {', '.join(gst_missing)}", "warn"))
 
     if not shutil.which("tailscale"):
-        checks.append(("Tailscale", "Not installed (required for remote access)", "warn"))
+        checks.append(("Tailscale (Optional)", "Not installed — Local Wi-Fi works without it", "muted"))
     else:
         daemon_res = subprocess.run(
             ["systemctl", "is-active", "--quiet", "tailscaled.service"],
@@ -197,11 +201,11 @@ def _run_system_checks() -> list[tuple[str, str, str]]:
             check=False,
         )
         if ts_res.returncode == 0:
-            checks.append(("Tailscale", "Connected", "ok"))
+            checks.append(("Tailscale (Optional)", "Connected", "ok"))
         elif daemon_res.returncode != 0:
-            checks.append(("Tailscale", "Service inactive (setup wizard will start it)", "warn"))
+            checks.append(("Tailscale (Optional)", "Inactive (setup wizard can start it)", "warn"))
         else:
-            checks.append(("Tailscale", "Not signed in (setup wizard will prompt)", "warn"))
+            checks.append(("Tailscale (Optional)", "Not signed in (or use Local Wi-Fi)", "warn"))
 
     if shutil.which("systemctl") and shutil.which("loginctl"):
         checks.append(("systemd --user", "Ready", "ok"))
@@ -544,9 +548,12 @@ def _run_gtk4() -> int:
                     ("Bootstrap complete", 1.0),
                 ]
                 assert proc.stdout is not None
+                last_error_line = ""
                 for raw in proc.stdout:
                     line = raw.rstrip("\n")
                     GLib.idle_add(self._append_log, line)
+                    if "[bazzite-remote] ERROR:" in line:
+                        last_error_line = line.split("ERROR:", 1)[1].strip()
                     for marker, frac in step_hints:
                         if marker in line:
                             GLib.idle_add(self._update_progress, frac, line.replace("[bazzite-remote] ", ""))
@@ -554,12 +561,13 @@ def _run_gtk4() -> int:
 
                 code = proc.wait()
                 if code == 0:
-                    GLib.idle_add(self._finish_install, True, "Installed! Opening Remote Desktop setup in your browser…")
+                    GLib.idle_add(self._finish_install, True, "Installed! Launching Remote Desktop…")
                 else:
+                    detail = f" — {last_error_line}" if last_error_line else ""
                     GLib.idle_add(
                         self._finish_install,
                         False,
-                        f"Installation exited with code {code}. Expand Installation Log for details.",
+                        f"Installation exited with code {code}{detail} (Expand Installation Log for details.)",
                     )
 
             threading.Thread(target=worker, daemon=True).start()

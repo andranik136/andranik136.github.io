@@ -76,7 +76,7 @@ cp -a "${REPO_DIR}/openapi.yaml" "${SHARE}/openapi.yaml"
 install -m 0755 "${REPO_DIR}/bootstrap.sh" "${SHARE}/bootstrap.sh"
 install -m 0755 "${REPO_DIR}/install-desktop.sh" "${SHARE}/install-desktop.sh"
 
-for f in main.py portal.py tray.py window.py webrtc_streamer.py display.py audio.py lan.py requirements.txt; do
+for f in main.py portal.py tray.py window.py webrtc_streamer.py display.py audio.py lan.py updater.py requirements.txt; do
     cp -a "${REPO_DIR}/control-plane/${f}" "${SHARE}/control-plane/${f}"
 done
 

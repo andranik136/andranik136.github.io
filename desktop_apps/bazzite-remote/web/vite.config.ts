@@ -6,7 +6,7 @@ import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-let appVersion = '1.5.0';
+let appVersion = '1.6.0';
 try {
   appVersion = readFileSync(resolve(__dirname, '../VERSION'), 'utf-8').trim() || appVersion;
 } catch {

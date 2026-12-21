@@ -15,6 +15,7 @@ import {
   Copy,
   Cpu,
   Download,
+  ExternalLink,
   Eye,
   Gamepad2,
   Info,
@@ -39,14 +40,20 @@ import {
 import {
   ApiError,
   authorizePortal,
+  checkForUpdates,
   configureLan,
+  downloadUpdate,
+  fetchDiagnostics,
   fetchPublicShare,
   fetchSetupState,
   fetchStatus,
+  fetchUpdateStatus,
+  grantTailscaleOperator,
   openLanFirewall,
   restartHostService,
   rotateLanPin,
   setHostAudioMute,
+  setupTailscale,
   startScreenShare,
   stopScreenShare,
   switchSession,
@@ -58,6 +65,8 @@ import { OnboardingWizard } from './components/OnboardingWizard';
 import { QualityDial } from './components/QualityDial';
 import { StreamViewer } from './components/StreamViewer';
 import type {
+  DiagnosticItem,
+  DiagnosticsResponse,
   LanInfo,
   PowerAction,
   PublicShareResponse,
@@ -66,6 +75,7 @@ import type {
   StatusResponse,
   StreamProfile,
   StreamProfileId,
+  UpdateStatusResponse,
 } from './types';
 
 type ViewTab = 'remote' | 'host';
@@ -164,8 +174,13 @@ export default function App() {
     useState<BeforeInstallPromptEvent | null>(null);
   const [isStandalonePwa, setIsStandalonePwa] = useState(false);
   const [statusData, setStatusData] = useState<StatusResponse | null>(null);
+  const [diagnostics, setDiagnostics] = useState<DiagnosticsResponse | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatusResponse | null>(null);
+  const [restartingForUpdate, setRestartingForUpdate] = useState(false);
+  const [copiedDiagId, setCopiedDiagId] = useState<string | null>(null);
   const [setupState, setSetupState] = useState<SetupStateResponse | null>(null);
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
+  const [forceSetupOpen, setForceSetupOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
@@ -206,14 +221,22 @@ export default function App() {
     }
 
     try {
-      const [data, setup] = await Promise.all([
+      const [data, setup, diag, upd] = await Promise.all([
         fetchStatus(),
         isInitial ? fetchSetupState().catch(() => null) : Promise.resolve(null),
+        fetchDiagnostics().catch(() => null),
+        fetchUpdateStatus().catch(() => null),
       ]);
       setStatusData(data);
       setLanAuthRequired(false);
       if (setup) {
         setSetupState(setup);
+      }
+      if (diag) {
+        setDiagnostics(diag);
+      }
+      if (upd) {
+        setUpdateStatus(upd);
       }
       setFetchError(null);
     } catch (err) {
@@ -570,6 +593,229 @@ export default function App() {
     }
   };
 
+  const handleCheckUpdates = async () => {
+    if (actionBusy !== null) return;
+    setActionBusy('update-check');
+    setUpdateStatus((prev) =>
+      prev
+        ? { ...prev, state: 'checking', message: 'Checking GitHub for updates…' }
+        : {
+            state: 'checking',
+            current_version: __APP_VERSION__,
+            latest_version: null,
+            downloaded_version: null,
+            update_available: false,
+            progress: 0,
+            message: 'Checking GitHub for updates…',
+            checked_at: null,
+            changelog_url:
+              'https://github.com/andranik136/andranik136.github.io/commits/main/desktop_apps/bazzite-remote',
+            appimage_url: null,
+          },
+    );
+    try {
+      const next = await checkForUpdates();
+      setUpdateStatus(next);
+    } catch (err) {
+      setUpdateStatus((prev) => ({
+        state: 'error',
+        current_version: prev?.current_version ?? __APP_VERSION__,
+        latest_version: prev?.latest_version ?? null,
+        downloaded_version: prev?.downloaded_version ?? null,
+        update_available: prev?.update_available ?? false,
+        progress: 0,
+        message: err instanceof ApiError ? err.message : 'Unable to check GitHub for updates.',
+        checked_at: prev?.checked_at ?? null,
+        changelog_url:
+          prev?.changelog_url ??
+          'https://github.com/andranik136/andranik136.github.io/commits/main/desktop_apps/bazzite-remote',
+        appimage_url: prev?.appimage_url ?? null,
+      }));
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleDownloadUpdate = async () => {
+    if (actionBusy !== null) return;
+    setActionBusy('update-download');
+    setUpdateStatus((prev) =>
+      prev
+        ? {
+            ...prev,
+            state: 'downloading',
+            progress: Math.max(5, prev.progress),
+            message: `Downloading v${prev.latest_version ?? 'latest'} from GitHub…`,
+          }
+        : prev,
+    );
+    const poll = window.setInterval(() => {
+      void fetchUpdateStatus()
+        .then((snap) => {
+          if (snap.state === 'downloading') {
+            setUpdateStatus(snap);
+          }
+        })
+        .catch(() => {
+          // Ignore transient polling failures.
+        });
+    }, 500);
+    try {
+      const next = await downloadUpdate();
+      setUpdateStatus(next);
+      if (next.state === 'ready_to_restart') {
+        setBanner({
+          text: `Update v${next.downloaded_version ?? next.latest_version} downloaded! Click Restart App to apply it.`,
+          tone: 'info',
+        });
+      }
+    } catch (err) {
+      setUpdateStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              state: 'error',
+              progress: 0,
+              message: err instanceof ApiError ? err.message : 'Update download failed.',
+            }
+          : prev,
+      );
+    } finally {
+      window.clearInterval(poll);
+      setActionBusy(null);
+    }
+  };
+
+  const handleRestartToApplyUpdate = async () => {
+    if (restartingForUpdate) return;
+    setRestartingForUpdate(true);
+    setActionBusy('update-restart');
+    setBanner({ text: 'Restarting Remote Desktop to apply the update…', tone: 'info' });
+    try {
+      await restartHostService();
+    } catch {
+      // Service may drop the connection immediately while restarting.
+    }
+
+    // Clear cached PWA shell assets so the browser loads the new build cleanly.
+    if (typeof window !== 'undefined' && 'caches' in window) {
+      try {
+        const keys = await window.caches.keys();
+        await Promise.all(keys.map((key) => window.caches.delete(key)));
+      } catch {
+        // Ignore cache API errors.
+      }
+    }
+
+    const deadline = Date.now() + 20_000;
+    await new Promise((resolve) => window.setTimeout(resolve, 1600));
+    while (Date.now() < deadline) {
+      try {
+        await fetchStatus();
+        window.location.reload();
+        return;
+      } catch {
+        await new Promise((resolve) => window.setTimeout(resolve, 700));
+      }
+    }
+    window.location.reload();
+  };
+
+  const handleCopyDiagCmd = async (id: string, cmd: string) => {
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setCopiedDiagId(id);
+      window.setTimeout(() => setCopiedDiagId(null), 2000);
+    } catch {
+      // Ignore clipboard denials.
+    }
+  };
+
+  const handleOpenSetupWizard = async () => {
+    const fresh = await fetchSetupState().catch(() => null);
+    if (fresh) {
+      setSetupState(fresh);
+    } else if (!setupState) {
+      setSetupState({
+        tailscale_installed: Boolean(statusData?.tailscale.hostname),
+        tailscale_daemon_active: Boolean(statusData?.tailscale.connected),
+        tailscale_connected: Boolean(statusData?.tailscale.connected),
+        tailscale_https_ready: Boolean(statusData?.tailscale.https_ready),
+        tailscale_dns: statusData?.tailscale.hostname ?? null,
+        lan_enabled: Boolean(statusData?.lan.enabled),
+        lan_https_ready: Boolean(statusData?.lan.https_active),
+        lan_url: statusData?.lan.https_url ?? statusData?.lan.http_url ?? null,
+        portal_ready: Boolean(statusData?.portal.has_restore_token || statusData?.portal.state === 'ready'),
+        needs_onboarding: true,
+      });
+    }
+    setOnboardingDismissed(false);
+    setForceSetupOpen(true);
+  };
+
+  const handleDiagnosticAction = async (item: DiagnosticItem) => {
+    if (!item.action_id || actionBusy !== null) return;
+    if (item.action_id === 'open_setup_wizard') {
+      await handleOpenSetupWizard();
+      return;
+    }
+    if (item.action_id === 'authorize_portal') {
+      await handleAuthorizePortal();
+      return;
+    }
+    if (item.action_id === 'open_lan_firewall') {
+      await handleOpenLanFirewall();
+      return;
+    }
+    if (item.action_id === 'restart_service') {
+      await handleRestartService();
+      return;
+    }
+    if (item.action_id === 'grant_ts_operator') {
+      setActionBusy(`diag-${item.id}`);
+      setBanner({
+        text: 'Approve the system password prompt on your desktop to update Tailscale permissions…',
+        tone: 'info',
+      });
+      try {
+        await grantTailscaleOperator();
+        const res = await setupTailscale();
+        setBanner({ text: res.message, tone: res.tailscale_https_ready ? 'info' : 'error' });
+        await loadStatus(false);
+      } catch (err) {
+        setBanner({
+          text: err instanceof ApiError ? err.message : 'Unable to grant Tailscale permission.',
+          tone: 'error',
+        });
+      } finally {
+        setActionBusy(null);
+      }
+      return;
+    }
+    if (item.action_id === 'setup_tailscale') {
+      setActionBusy(`diag-${item.id}`);
+      setBanner(null);
+      try {
+        const res = await setupTailscale();
+        if (res.auth_url) {
+          window.open(res.auth_url, '_blank', 'noopener,noreferrer');
+        }
+        setBanner({
+          text: res.message,
+          tone: res.tailscale_https_ready ? 'info' : 'error',
+        });
+        await loadStatus(false);
+      } catch (err) {
+        setBanner({
+          text: err instanceof ApiError ? err.message : 'Unable to configure Tailscale.',
+          tone: 'error',
+        });
+      } finally {
+        setActionBusy(null);
+      }
+    }
+  };
+
   const handleConfirmPowerAction = async () => {
     const action = pendingPowerAction;
     if (!action) return;
@@ -689,16 +935,20 @@ export default function App() {
     );
   }
 
-  if (setupState?.needs_onboarding && !onboardingDismissed) {
+  if ((setupState?.needs_onboarding && !onboardingDismissed) || (forceSetupOpen && setupState)) {
     return (
       <OnboardingWizard
         initialState={setupState}
         onStateChange={setSetupState}
         onComplete={() => {
           setOnboardingDismissed(true);
+          setForceSetupOpen(false);
           void loadStatus(false);
         }}
-        onSkip={() => setOnboardingDismissed(true)}
+        onSkip={() => {
+          setOnboardingDismissed(true);
+          setForceSetupOpen(false);
+        }}
       />
     );
   }
@@ -884,6 +1134,37 @@ export default function App() {
 
       {/* Main workspace */}
       <main className="safe-px relative z-10 mx-auto max-w-5xl py-6 pb-[calc(env(safe-area-inset-bottom,0px)+4rem)] sm:px-6 sm:py-10">
+        {/* Update ready-to-restart banner */}
+        {updateStatus?.state === 'ready_to_restart' && (
+          <div className="mx-auto mb-6 flex max-w-4xl flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-100">
+            <div className="flex items-center gap-2.5">
+              <Download className="h-4 w-4 shrink-0 text-emerald-400" />
+              <span>
+                Update <strong className="font-mono text-emerald-300">v{updateStatus.downloaded_version ?? updateStatus.latest_version}</strong>{' '}
+                is downloaded and ready. Restart the app to finish updating.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleRestartToApplyUpdate()}
+              disabled={restartingForUpdate}
+              className="btn-tactile inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-60"
+            >
+              {restartingForUpdate ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  Restarting…
+                </>
+              ) : (
+                <>
+                  <RotateCw className="h-3.5 w-3.5" />
+                  Restart App
+                </>
+              )}
+            </button>
+          </div>
+        )}
+
         {/* Global transient error / feedback banners */}
         {(fetchError || banner) && (
           <div className="mx-auto mb-6 max-w-4xl space-y-2.5">
@@ -1148,17 +1429,46 @@ export default function App() {
                           </div>
                         </>
                       ) : (
-                        <div className="flex w-full flex-col items-center gap-2 rounded-2xl border border-dashed border-zinc-700 bg-zinc-950/60 p-6 text-center text-xs text-zinc-400">
-                          <Lock className="h-5 w-5 text-zinc-500" />
-                          <p>Tailscale HTTPS address not detected yet.</p>
-                          <button
-                            type="button"
-                            onClick={() => setShareChannel('lan')}
-                            className="mt-1 inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500/20"
-                          >
-                            <Wifi className="h-3 w-3" />
-                            Use Local Wi-Fi Instead
-                          </button>
+                        <div className="flex w-full flex-col items-center gap-2.5 rounded-2xl border border-dashed border-zinc-700 bg-zinc-950/60 p-5 text-center text-xs text-zinc-400">
+                          <Lock className="h-5 w-5 text-amber-400" />
+                          <p className="leading-relaxed text-zinc-300">
+                            {statusData?.tailscale.issue_summary ??
+                              'Tailscale HTTPS address not ready yet.'}
+                          </p>
+                          {statusData?.tailscale.manual_command && (
+                            <code className="w-full overflow-x-auto whitespace-nowrap rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-[10px] text-emerald-300">
+                              {statusData.tailscale.manual_command}
+                            </code>
+                          )}
+                          <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => void handleOpenSetupWizard()}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-[11px] font-semibold text-zinc-950 transition hover:bg-emerald-400"
+                            >
+                              <ShieldCheck className="h-3 w-3" />
+                              Fix Tailscale Setup
+                            </button>
+                            {statusData?.tailscale.help_url && (
+                              <a
+                                href={statusData.tailscale.help_url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800"
+                              >
+                                {statusData.tailscale.help_label ?? 'Tailscale Admin'}
+                                <ExternalLink className="h-3 w-3" />
+                              </a>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setShareChannel('lan')}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500/20"
+                            >
+                              <Wifi className="h-3 w-3" />
+                              Use Local Wi-Fi
+                            </button>
+                          </div>
                         </div>
                       )}
                     </div>
@@ -1345,8 +1655,109 @@ export default function App() {
                 )}
               </section>
 
-              {/* Right column: System Status + Controls */}
+              {/* Right column: Troubleshooter (when needed) + System Status + Controls */}
               <div className="flex flex-col gap-5 md:col-span-7">
+                {diagnostics &&
+                  diagnostics.checks.some((c) => c.status !== 'ok') && (
+                    <section
+                      aria-label="Diagnostics and quick fixes"
+                      className="rounded-2xl border border-amber-500/30 bg-amber-500/5 p-5 shadow-xl"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <AlertCircle className="h-4 w-4 text-amber-400" />
+                          <h2 className="text-sm font-semibold text-amber-100">
+                            Action Needed
+                          </h2>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenSetupWizard()}
+                          className="text-[11px] font-medium text-emerald-300 hover:text-emerald-200"
+                        >
+                          Open Setup Wizard
+                        </button>
+                      </div>
+                      <ul className="mt-3.5 space-y-3">
+                        {diagnostics.checks
+                          .filter((c) => c.status !== 'ok')
+                          .map((item) => (
+                            <li
+                              key={item.id}
+                              className="space-y-2 rounded-xl border border-zinc-800/90 bg-zinc-950/75 p-3.5 text-xs"
+                            >
+                              <div className="flex flex-wrap items-start justify-between gap-2">
+                                <div className="min-w-0 flex-1">
+                                  <p
+                                    className={`font-semibold ${
+                                      item.status === 'error' ? 'text-red-300' : 'text-amber-200'
+                                    }`}
+                                  >
+                                    {item.label}
+                                  </p>
+                                  <p className="mt-0.5 leading-relaxed text-zinc-300">
+                                    {item.summary}
+                                  </p>
+                                </div>
+                                {item.action_id && item.action_label && (
+                                  <button
+                                    type="button"
+                                    disabled={actionBusy !== null}
+                                    onClick={() => void handleDiagnosticAction(item)}
+                                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 py-1.5 text-[11px] font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50"
+                                  >
+                                    {actionBusy === `diag-${item.id}` && (
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                    )}
+                                    {item.action_label}
+                                  </button>
+                                )}
+                              </div>
+
+                              {item.manual_command && (
+                                <div className="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900/90 px-2.5 py-1.5">
+                                  <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-[10px] text-emerald-300">
+                                    {item.manual_command}
+                                  </code>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleCopyDiagCmd(item.id, item.manual_command!)
+                                    }
+                                    className="inline-flex shrink-0 items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-200 hover:bg-zinc-700"
+                                  >
+                                    {copiedDiagId === item.id ? (
+                                      <>
+                                        <Check className="h-2.5 w-2.5 text-emerald-400" />
+                                        Copied
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Copy className="h-2.5 w-2.5" />
+                                        Copy
+                                      </>
+                                    )}
+                                  </button>
+                                </div>
+                              )}
+
+                              {item.help_url && (
+                                <a
+                                  href={item.help_url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-300 hover:underline"
+                                >
+                                  {item.help_label ?? 'Open Help Link'}
+                                  <ExternalLink className="h-3 w-3" />
+                                </a>
+                              )}
+                            </li>
+                          ))}
+                      </ul>
+                    </section>
+                  )}
+
                 {/* System telemetry card */}
                 <section className="rounded-2xl border border-zinc-800 bg-zinc-900/75 p-6 shadow-xl">
                   <div className="flex items-center justify-between gap-2">
@@ -1451,7 +1862,7 @@ export default function App() {
                       </dd>
                     </div>
 
-                    <div className="flex items-center justify-between gap-4 py-3 last:pb-0">
+                    <div className="flex items-center justify-between gap-4 py-3">
                       <dt className="text-zinc-400">Screen Sharing</dt>
                       <dd>
                         {portalReady ? (
@@ -1473,6 +1884,116 @@ export default function App() {
                             )}
                             Approve Access
                           </button>
+                        )}
+                      </dd>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-3 py-3 last:pb-0">
+                      <dt className="shrink-0 whitespace-nowrap text-zinc-400">Software Update</dt>
+                      <dd className="flex min-w-0 flex-1 flex-col items-end gap-1.5">
+                        <div className="flex flex-wrap items-center justify-end gap-2">
+                          <span className="font-mono text-[11px] text-zinc-500">
+                            v{updateStatus?.current_version ?? __APP_VERSION__}
+                          </span>
+
+                          {updateStatus?.state === 'up_to_date' && (
+                            <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
+                              <Check className="h-3 w-3" />
+                              Up to date
+                            </span>
+                          )}
+
+                          {updateStatus?.state === 'available' && updateStatus.latest_version && (
+                            <>
+                              <span className="rounded-full border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 font-mono text-[11px] font-medium text-sky-300">
+                                v{updateStatus.latest_version} available
+                              </span>
+                              <button
+                                type="button"
+                                disabled={actionBusy !== null}
+                                onClick={() => void handleDownloadUpdate()}
+                                className="btn-tactile inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50"
+                              >
+                                <Download className="h-3 w-3" />
+                                Download Update
+                              </button>
+                            </>
+                          )}
+
+                          {updateStatus?.state === 'downloading' && (
+                            <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-200">
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                              Downloading… {updateStatus.progress}%
+                            </span>
+                          )}
+
+                          {updateStatus?.state === 'ready_to_restart' && (
+                            <button
+                              type="button"
+                              disabled={restartingForUpdate}
+                              onClick={() => void handleRestartToApplyUpdate()}
+                              className="btn-tactile inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-60"
+                            >
+                              {restartingForUpdate ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <RotateCw className="h-3 w-3" />
+                              )}
+                              {restartingForUpdate
+                                ? 'Restarting…'
+                                : `Restart App (v${updateStatus.downloaded_version ?? updateStatus.latest_version})`}
+                            </button>
+                          )}
+
+                          {updateStatus?.state !== 'downloading' &&
+                            updateStatus?.state !== 'ready_to_restart' &&
+                            updateStatus?.state !== 'available' && (
+                              <button
+                                type="button"
+                                disabled={actionBusy !== null}
+                                onClick={() => void handleCheckUpdates()}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800/80 px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition hover:bg-zinc-700 disabled:opacity-50"
+                              >
+                                {updateStatus?.state === 'checking' || actionBusy === 'update-check' ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <RefreshCw className="h-3 w-3" />
+                                )}
+                                {updateStatus?.state === 'error'
+                                  ? 'Retry Check'
+                                  : updateStatus?.state === 'up_to_date'
+                                    ? 'Check Again'
+                                    : 'Check for Updates'}
+                              </button>
+                            )}
+                        </div>
+
+                        {updateStatus?.state === 'available' && (
+                          <a
+                            href={updateStatus.changelog_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-[10px] font-medium text-zinc-400 hover:text-emerald-300"
+                          >
+                            View changes on GitHub
+                            <ExternalLink className="h-2.5 w-2.5" />
+                          </a>
+                        )}
+
+                        {updateStatus?.state === 'error' && updateStatus.message && (
+                          <div className="flex flex-wrap items-center justify-end gap-2 text-right text-[11px] text-red-300">
+                            <span>{updateStatus.message}</span>
+                            {updateStatus.appimage_url && (
+                              <a
+                                href={updateStatus.appimage_url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="underline hover:text-red-200"
+                              >
+                                Download AppImage
+                              </a>
+                            )}
+                          </div>
                         )}
                       </dd>
                     </div>
@@ -1675,6 +2196,13 @@ export default function App() {
                         Manage session mode and power state on {hostName}.
                       </p>
                     </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenSetupWizard()}
+                      className="rounded-lg border border-zinc-700 bg-zinc-800/80 px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition hover:bg-zinc-700"
+                    >
+                      Setup Wizard
+                    </button>
                   </div>
 
                   <div className="mt-5 grid grid-cols-2 gap-2.5">
@@ -1743,8 +2271,31 @@ export default function App() {
         )}
       </main>
 
-      {/* Fixed bottom-right version + icon-only Info toggle */}
+      {/* Fixed bottom-right version + optional update pill + icon-only Info toggle */}
       <div className="fixed right-[calc(env(safe-area-inset-right,0px)+1rem)] bottom-[calc(env(safe-area-inset-bottom,0px)+1rem)] z-30 flex items-center gap-2 sm:right-[calc(env(safe-area-inset-right,0px)+1.25rem)] sm:bottom-[calc(env(safe-area-inset-bottom,0px)+1.25rem)]">
+        {updateStatus?.state === 'ready_to_restart' ? (
+          <button
+            type="button"
+            disabled={restartingForUpdate}
+            onClick={() => void handleRestartToApplyUpdate()}
+            className="btn-tactile inline-flex items-center gap-1 rounded-full border border-emerald-500/50 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 backdrop-blur-md transition hover:bg-emerald-500/30 disabled:opacity-60"
+          >
+            <RotateCw className={`h-3 w-3 ${restartingForUpdate ? 'animate-spin' : ''}`} />
+            <span>Restart</span>
+          </button>
+        ) : updateStatus?.state === 'available' ? (
+          <button
+            type="button"
+            onClick={() => {
+              setInfoOpen(false);
+              setActiveTab('host');
+            }}
+            className="btn-tactile inline-flex items-center gap-1 rounded-full border border-sky-500/45 bg-sky-500/15 px-2.5 py-1 text-[11px] font-medium text-sky-200 backdrop-blur-md transition hover:bg-sky-500/25"
+          >
+            <Download className="h-3 w-3" />
+            <span>Update</span>
+          </button>
+        ) : null}
         <span className="select-none font-mono text-[11px] font-medium tracking-tight text-zinc-500">
           v{__APP_VERSION__}
         </span>

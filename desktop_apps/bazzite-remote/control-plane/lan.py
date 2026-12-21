@@ -579,59 +579,113 @@ class LanManager:
     def check_firewall(self) -> tuple[bool, bool]:
         """Return (firewall_open, firewall_needs_action) for ports 8788/tcp and 8789/tcp."""
         fw_cmd = shutil.which("firewall-cmd")
-        if not fw_cmd:
-            return True, False
-
+        ufw_cmd = shutil.which("ufw")
         systemctl = shutil.which("systemctl")
-        if systemctl:
+
+        # 1. Fedora / Bazzite firewalld
+        if fw_cmd:
+            fw_active = True
+            if systemctl:
+                try:
+                    res = subprocess.run(
+                        [systemctl, "is-active", "--quiet", "firewalld.service"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=1.0,
+                        check=False,
+                    )
+                    fw_active = res.returncode == 0
+                except Exception:
+                    fw_active = False
+            if fw_active:
+                try:
+                    res = subprocess.run(
+                        [fw_cmd, "--list-ports"],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                        timeout=1.5,
+                        check=False,
+                    )
+                    if res.returncode != 0:
+                        return False, True
+                    ports_out = res.stdout.strip()
+                    has_https = _parse_port_specs(ports_out, LAN_HTTPS_PORT, "tcp")
+                    has_http = _parse_port_specs(ports_out, LAN_HTTP_PORT, "tcp")
+                    return (True, False) if (has_https and has_http) else (False, True)
+                except Exception:
+                    return False, True
+
+        # 2. Ubuntu / Debian / Mint ufw fallback
+        if ufw_cmd:
             try:
                 res = subprocess.run(
-                    [systemctl, "is-active", "--quiet", "firewalld.service"],
-                    stdout=subprocess.DEVNULL,
+                    [ufw_cmd, "status"],
+                    stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
-                    timeout=1.0,
+                    text=True,
+                    timeout=1.5,
                     check=False,
                 )
-                if res.returncode != 0:
-                    return True, False
+                out = res.stdout.lower()
+                if res.returncode == 0 and "status: active" in out:
+                    has_https = str(LAN_HTTPS_PORT) in out
+                    has_http = str(LAN_HTTP_PORT) in out
+                    return (True, False) if (has_https and has_http) else (False, True)
             except Exception:
-                return True, False
+                pass
 
-        try:
-            res = subprocess.run(
-                [fw_cmd, "--list-ports"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=1.5,
-                check=False,
-            )
-            if res.returncode != 0:
-                return False, True
-            ports_out = res.stdout.strip()
-            has_https = _parse_port_specs(ports_out, LAN_HTTPS_PORT, "tcp")
-            has_http = _parse_port_specs(ports_out, LAN_HTTP_PORT, "tcp")
-            if has_https and has_http:
-                return True, False
-            return False, True
-        except Exception:
-            return False, True
+        return True, False
 
     async def open_firewall_async(self) -> None:
         pkexec = shutil.which("pkexec")
         fw_cmd = shutil.which("firewall-cmd")
-        if not pkexec or not fw_cmd:
-            raise FileNotFoundError("pkexec or firewall-cmd is not available on this host.")
+        ufw_cmd = shutil.which("ufw")
+        if not pkexec or (not fw_cmd and not ufw_cmd):
+            raise FileNotFoundError(
+                "pkexec or firewall management command (firewall-cmd / ufw) is not available on this host."
+            )
 
-        cmd = [
-            pkexec,
-            "/bin/sh",
-            "-c",
-            f'"$1" --add-port={LAN_HTTPS_PORT}/tcp --add-port={LAN_HTTP_PORT}/tcp '
-            f'&& "$1" --permanent --add-port={LAN_HTTPS_PORT}/tcp --add-port={LAN_HTTP_PORT}/tcp',
-            "remote-desktop-lan-fw",
-            fw_cmd,
-        ]
+        use_firewalld = False
+        if fw_cmd:
+            systemctl = shutil.which("systemctl")
+            if systemctl:
+                try:
+                    chk = subprocess.run(
+                        [systemctl, "is-active", "--quiet", "firewalld.service"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=1.0,
+                        check=False,
+                    )
+                    use_firewalld = chk.returncode == 0
+                except Exception:
+                    use_firewalld = False
+            else:
+                use_firewalld = True
+
+        if use_firewalld and fw_cmd:
+            cmd = [
+                pkexec,
+                "/bin/sh",
+                "-c",
+                f'"$1" --add-port={LAN_HTTPS_PORT}/tcp --add-port={LAN_HTTP_PORT}/tcp '
+                f'&& "$1" --permanent --add-port={LAN_HTTPS_PORT}/tcp --add-port={LAN_HTTP_PORT}/tcp',
+                "remote-desktop-lan-fw",
+                fw_cmd,
+            ]
+        elif ufw_cmd:
+            cmd = [
+                pkexec,
+                "/bin/sh",
+                "-c",
+                f'"$1" allow {LAN_HTTPS_PORT}/tcp && "$1" allow {LAN_HTTP_PORT}/tcp',
+                "remote-desktop-lan-fw",
+                ufw_cmd,
+            ]
+        else:
+            raise FileNotFoundError("No active firewall (firewalld or ufw) detected.")
+
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -650,7 +704,7 @@ class LanManager:
         if rc != 0:
             err = stderr_b.decode("utf-8", errors="replace").strip()
             out = stdout_b.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(err or out or f"firewall-cmd exited with code {rc}.")
+            raise RuntimeError(err or out or f"Firewall command exited with code {rc}.")
 
     # ------------------------------------------------------------------
     # Secondary in-process Uvicorn listeners (lifespan="off")

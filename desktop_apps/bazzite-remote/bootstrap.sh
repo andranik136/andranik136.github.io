@@ -254,7 +254,9 @@ install_and_start_service() {
     linger_state="$(loginctl show-user "${USER}" -p Linger --value 2>/dev/null || echo "no")"
     if [[ "${linger_state}" != "yes" ]]; then
         log "Enabling systemd user linger for ${USER}..."
-        loginctl enable-linger "${USER}"
+        if ! loginctl enable-linger "${USER}" 2>/dev/null; then
+            warn "Could not enable systemd user linger automatically (services will still run while logged in). You can run 'sudo loginctl enable-linger ${USER}' later if needed."
+        fi
     else
         log "User linger is already enabled for ${USER}."
     fi
@@ -267,40 +269,107 @@ install_and_start_service() {
     systemctl --user restart bazzite-remote-api.service
 }
 
+# Helper: extract first Tailscale approval/login URL from CLI output
+extract_tailscale_url() {
+    python3 -c '
+import re, sys
+text = sys.stdin.read()
+m = re.search(r"https://login\.tailscale\.com/\S+", text)
+if m:
+    print(m.group(0).rstrip(".,;)"))
+' 2>/dev/null || true
+}
+
+# Helper: run tailscale serve with a short timeout without aborting under set -e
+run_tailscale_serve() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 6s tailscale serve --bg --https=443 --set-path=/ "http://127.0.0.1:${API_PORT}" 2>&1
+    else
+        tailscale serve --bg --https=443 --set-path=/ "http://127.0.0.1:${API_PORT}" 2>&1
+    fi
+}
+
 # 9. Configure single Tailscale Serve HTTPS route for / -> 127.0.0.1:8787
 configure_tailscale_serve() {
     if ! command -v tailscale >/dev/null 2>&1; then
-        warn "Tailscale is not installed yet. Install Tailscale (e.g. 'ujust setup-tailscale'), then open http://127.0.0.1:${API_PORT} to finish setup."
-        return
+        warn "Tailscale is not installed yet. You can use Local Wi-Fi Only mode immediately, or run 'ujust setup-tailscale' and finish setup at http://127.0.0.1:${API_PORT}."
+        return 0
     fi
 
-    if ! tailscale status >/dev/null 2>&1; then
-        warn "Tailscale does not appear connected. Open http://127.0.0.1:${API_PORT} to complete setup."
-        return
+    local ts_rc=0
+    local ts_out=""
+    ts_out="$(tailscale status 2>&1)" || ts_rc=$?
+    if (( ts_rc != 0 )); then
+        local ts_lower
+        ts_lower="$(printf '%s' "${ts_out}" | tr '[:upper:]' '[:lower:]')"
+        if [[ "${ts_lower}" == *"failed to connect to local tailscaled"* || "${ts_lower}" == *"not running"* ]]; then
+            warn "Tailscale background service (tailscaled) is not running yet. Open http://127.0.0.1:${API_PORT} and click 'Start Tailscale & Sign In' (or choose Local Wi-Fi Only)."
+        else
+            warn "Tailscale is installed but not signed in yet. Open http://127.0.0.1:${API_PORT} to sign in, or choose Local Wi-Fi Only."
+        fi
+        return 0
     fi
 
     log "Configuring Tailscale Serve HTTPS route (/ -> 127.0.0.1:${API_PORT})..."
-    if ! tailscale serve status >/dev/null 2>&1; then
-        if [[ -t 0 ]] && [[ -z "${REMOTE_DESKTOP_NONINTERACTIVE:-}" ]]; then
-            warn "Granting current user (${USER}) Tailscale operator permission (one-time sudo prompt)..."
-            sudo tailscale set --operator="${USER}"
-        else
-            log "Skipping Tailscale Serve route in non-interactive mode. Click 'Grant Operator Permission' in the Setup Wizard at http://127.0.0.1:${API_PORT}."
-            return
+    local serve_rc=0
+    local serve_out=""
+    serve_out="$(run_tailscale_serve)" || serve_rc=$?
+
+    local serve_lower
+    serve_lower="$(printf '%s' "${serve_out}" | tr '[:upper:]' '[:lower:]')"
+
+    if (( serve_rc != 0 )) && [[ "${serve_lower}" == *"access denied"* || "${serve_lower}" == *"operator"* ]]; then
+        if [[ -t 0 ]] && [[ -z "${REMOTE_DESKTOP_NONINTERACTIVE:-}" ]] && command -v sudo >/dev/null 2>&1; then
+            warn "Tailscale needs one-time operator permission for user '${USER}' to manage HTTPS routes (sudo prompt)..."
+            if sudo tailscale set --operator="${USER}"; then
+                serve_rc=0
+                serve_out="$(run_tailscale_serve)" || serve_rc=$?
+                serve_lower="$(printf '%s' "${serve_out}" | tr '[:upper:]' '[:lower:]')"
+            else
+                warn "Could not grant Tailscale operator permission automatically."
+            fi
         fi
     fi
 
-    tailscale serve --bg --https=443 --set-path=/ "http://127.0.0.1:${API_PORT}"
-
-    if [[ -n "${TS_DNS}" ]]; then
-        log "Tailscale HTTPS endpoint configured: https://${TS_DNS}/"
-    else
-        log "Tailscale HTTPS route configured. Run 'tailscale serve status' to inspect."
+    if (( serve_rc == 0 )); then
+        if [[ -n "${TS_DNS}" ]]; then
+            log "Tailscale HTTPS endpoint configured: https://${TS_DNS}/"
+        else
+            log "Tailscale HTTPS route configured. Run 'tailscale serve status' to inspect."
+        fi
+        return 0
     fi
+
+    # Never fail bootstrap because of Tailscale account/ACL/operator state — finish install
+    # so the Setup Wizard & Troubleshooter can guide the user with 1-click fixes and links.
+    if [[ "${serve_lower}" == *"access denied"* || "${serve_lower}" == *"operator"* ]]; then
+        warn "Tailscale is installed, but your user '${USER}' does not have permission to configure HTTPS Serve routes yet."
+        warn "Fix automatically: open http://127.0.0.1:${API_PORT} and click 'Grant Tailscale Permission' (uses a desktop password prompt)."
+        warn "Or run once in a terminal: sudo tailscale set --operator=${USER}"
+        return 0
+    fi
+
+    local auth_url=""
+    auth_url="$(printf '%s' "${serve_out}" | extract_tailscale_url)"
+    if [[ "${serve_lower}" == *"serve is not enabled"* || "${serve_lower}" == *"not enabled"* ]] || (( serve_rc == 124 )); then
+        warn "Tailscale Serve / HTTPS Certificates must be enabled once on your Tailscale account (tailnet)."
+        if [[ -n "${auth_url}" ]]; then
+            warn "Open this link to enable Serve: ${auth_url}"
+        else
+            warn "Open https://login.tailscale.com/admin/dns and enable MagicDNS & HTTPS Certificates."
+        fi
+        warn "Then open http://127.0.0.1:${API_PORT} to bind HTTPS automatically (or switch to Local Wi-Fi Only)."
+        return 0
+    fi
+
+    warn "Could not bind Tailscale HTTPS route yet: ${serve_out:-exit ${serve_rc}}"
+    warn "Check Tailscale settings at https://login.tailscale.com/admin/dns or open http://127.0.0.1:${API_PORT} for guided troubleshooting."
+    return 0
 }
 
 write_version_stamp() {
     if [[ -f "${REPO_DIR}/VERSION" ]]; then
+        install -m 0644 "${REPO_DIR}/VERSION" "${DATA_DIR}/VERSION"
         install -m 0644 "${REPO_DIR}/VERSION" "${DATA_DIR}/.version"
     fi
 }

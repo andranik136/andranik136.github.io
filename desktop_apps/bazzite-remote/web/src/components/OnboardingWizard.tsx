@@ -216,6 +216,11 @@ export function OnboardingWizard({
     !initialState.tailscale_daemon_active && initialState.tailscale_installed,
   );
   const [tsAuthUrl, setTsAuthUrl] = useState<string | null>(null);
+  const [tsHelpUrl, setTsHelpUrl] = useState<string | null>(null);
+  const [tsHelpLabel, setTsHelpLabel] = useState<string | null>(null);
+  const [tsManualCmd, setTsManualCmd] = useState<string | null>(null);
+  const [tsIssueCode, setTsIssueCode] = useState<string | null>(null);
+  const [tsCopiedCmd, setTsCopiedCmd] = useState(false);
   const [tsError, setTsError] = useState<string | null>(null);
   const [tsMessage, setTsMessage] = useState<string | null>(null);
   const autoCheckedRef = useRef(false);
@@ -254,6 +259,10 @@ export function OnboardingWizard({
         const res = await setupTailscale();
         setTsNeedsOperator(res.needs_operator);
         setTsAuthUrl(res.auth_url);
+        setTsHelpUrl(res.help_url ?? null);
+        setTsHelpLabel(res.help_label ?? null);
+        setTsManualCmd(res.manual_command ?? null);
+        setTsIssueCode(res.issue_code ?? null);
         setTsMessage(res.message);
         if (openAuthInNewTab && res.auth_url) {
           window.open(res.auth_url, '_blank', 'noopener,noreferrer');
@@ -261,6 +270,10 @@ export function OnboardingWizard({
         const next = await refreshSetupState();
         if (next && next.tailscale_connected && next.tailscale_https_ready) {
           setTsAuthUrl(null);
+          setTsHelpUrl(null);
+          setTsHelpLabel(null);
+          setTsManualCmd(null);
+          setTsIssueCode(null);
           setTsNeedsOperator(false);
           setStep(2);
         }
@@ -358,24 +371,63 @@ export function OnboardingWizard({
     }
   };
 
-  // Poll until the user finishes signing in or creating a Tailscale account.
+  // Poll until the user finishes signing in or enabling HTTPS/Serve, and re-check when returning to this tab.
   useEffect(() => {
-    if (step !== 1 || !tsAuthUrl || tsBusy || setupState.tailscale_connected) return;
+    const waitingForLogin = Boolean(tsAuthUrl && !setupState.tailscale_connected);
+    const waitingForHttps = Boolean(
+      setupState.tailscale_connected && !setupState.tailscale_https_ready && tsHelpUrl && !tsNeedsOperator,
+    );
+    if (step !== 1 || tsBusy || (!waitingForLogin && !waitingForHttps)) return;
+
+    const checkOnce = async () => {
+      const next = await refreshSetupState();
+      if (!next) return;
+      if (next.tailscale_connected && !next.tailscale_https_ready && !autoBoundRef.current) {
+        autoBoundRef.current = true;
+        await runTailscaleSetup(false);
+      } else if (next.tailscale_connected && next.tailscale_https_ready) {
+        setTsAuthUrl(null);
+        setTsHelpUrl(null);
+        setTsManualCmd(null);
+        setStep(2);
+      }
+    };
+
     const timer = window.setInterval(() => {
-      void (async () => {
-        const next = await refreshSetupState();
-        if (!next) return;
-        if (next.tailscale_connected && !next.tailscale_https_ready && !autoBoundRef.current) {
-          autoBoundRef.current = true;
-          await runTailscaleSetup(false);
-        } else if (next.tailscale_connected && next.tailscale_https_ready) {
-          setTsAuthUrl(null);
-          setStep(2);
-        }
-      })();
-    }, 2000);
-    return () => window.clearInterval(timer);
-  }, [step, tsAuthUrl, tsBusy, setupState.tailscale_connected, refreshSetupState, runTailscaleSetup]);
+      void checkOnce();
+    }, waitingForLogin ? 2000 : 3000);
+    const onFocus = () => {
+      autoBoundRef.current = false;
+      void checkOnce();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onFocus);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onFocus);
+    };
+  }, [
+    step,
+    tsAuthUrl,
+    tsHelpUrl,
+    tsNeedsOperator,
+    tsBusy,
+    setupState.tailscale_connected,
+    setupState.tailscale_https_ready,
+    refreshSetupState,
+    runTailscaleSetup,
+  ]);
+
+  const handleCopyManualCmd = async (cmd: string) => {
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setTsCopiedCmd(true);
+      window.setTimeout(() => setTsCopiedCmd(false), 2000);
+    } catch {
+      // Ignore clipboard denials.
+    }
+  };
 
   const handleAuthorizePortal = async () => {
     setPortalBusy(true);
@@ -748,18 +800,69 @@ export function OnboardingWizard({
               {tsMessage && !tsError && (
                 <div
                   role="status"
-                  className={`flex items-start gap-2.5 rounded-xl border p-3.5 text-xs ${
-                    tsNeedsOperator
-                      ? 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+                  className={`space-y-2.5 rounded-xl border p-3.5 text-xs ${
+                    tsNeedsOperator || tsIssueCode
+                      ? 'border-amber-500/30 bg-amber-500/10 text-amber-100'
                       : 'border-zinc-700 bg-zinc-800/60 text-zinc-200'
                   }`}
                 >
-                  {tsNeedsOperator ? (
-                    <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-                  ) : (
-                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+                  <div className="flex items-start gap-2.5">
+                    {tsNeedsOperator || tsIssueCode ? (
+                      <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                    ) : (
+                      <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+                    )}
+                    <p className="leading-relaxed">{tsMessage}</p>
+                  </div>
+
+                  {tsManualCmd && (
+                    <div className="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950/85 px-2.5 py-2">
+                      <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-[11px] text-emerald-300">
+                        {tsManualCmd}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyManualCmd(tsManualCmd)}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-[10px] font-medium text-zinc-200 hover:bg-zinc-800"
+                      >
+                        {tsCopiedCmd ? (
+                          <>
+                            <Check className="h-3 w-3 text-emerald-400" />
+                            Copied
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3 w-3" />
+                            Copy
+                          </>
+                        )}
+                      </button>
+                    </div>
                   )}
-                  <p>{tsMessage}</p>
+
+                  {(tsHelpUrl || tsNeedsOperator || tsIssueCode) && (
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      {tsHelpUrl && tsHelpUrl !== tsAuthUrl && (
+                        <a
+                          href={tsHelpUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/40 bg-zinc-950/60 px-2.5 py-1.5 text-[11px] font-medium text-amber-100 transition hover:bg-zinc-900"
+                        >
+                          <span>{tsHelpLabel ?? 'Open Tailscale Settings'}</span>
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setConnMode('lan')}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700/80 bg-zinc-950/60 px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 transition hover:border-emerald-500/40 hover:text-emerald-300"
+                      >
+                        <Wifi className="h-3 w-3" />
+                        <span>Use Local Wi-Fi Instead</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -790,7 +893,9 @@ export function OnboardingWizard({
                       ) : (
                         <>
                           <ShieldCheck className="h-4 w-4" />
-                          Start Tailscale &amp; Sign In
+                          {setupState.tailscale_connected
+                            ? 'Grant Tailscale Permission'
+                            : 'Start Tailscale & Sign In'}
                         </>
                       )}
                     </button>

@@ -15,9 +15,18 @@ import json, urllib.request
 try:
     with urllib.request.urlopen("http://127.0.0.1:8787/api/v1/status", timeout=1.5) as resp:
         data = json.loads(resp.read().decode("utf-8"))
-        val = (data.get("tailscale") or {}).get("web_url") or ""
-        if val:
-            print(val)
+        ts = data.get("tailscale") or {}
+        if ts.get("web_url") and ts.get("https_ready", True):
+            print(ts["web_url"])
+            raise SystemExit(0)
+        lan = data.get("lan") or {}
+        if lan.get("enabled"):
+            if lan.get("https_active") and lan.get("https_url"):
+                print(lan["https_url"])
+                raise SystemExit(0)
+            if lan.get("http_active") and lan.get("http_url"):
+                print(lan["http_url"])
+                raise SystemExit(0)
 except Exception:
     pass
 ' 2>/dev/null || true)"
@@ -25,16 +34,6 @@ except Exception:
     if [[ -n "${url}" ]]; then
         printf '%s' "${url}"
         return
-    fi
-
-    if [[ -f "${API_ENV}" ]]; then
-        local host
-        host="$(grep -E '^TAILSCALE_HOSTNAME=' "${API_ENV}" | head -n1 | cut -d= -f2- | tr -d '[:space:]' || true)"
-        host="${host%.}"
-        if [[ -n "${host}" ]]; then
-            printf 'https://%s/' "${host}"
-            return
-        fi
     fi
 
     printf '%s' "${LOCAL_URL}"

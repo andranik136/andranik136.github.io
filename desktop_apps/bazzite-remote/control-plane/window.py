@@ -102,9 +102,12 @@ class RemoteDesktopWindow(Adw.ApplicationWindow):
         except Exception:
             pass
 
+        self._retried_load = False
         self._webview.connect("decide-policy", self._on_decide_policy)
         self._webview.connect("permission-request", self._on_permission_request)
         self._webview.connect("create", self._on_create)
+        self._webview.connect("load-changed", self._on_load_changed)
+        self._webview.connect("load-failed", self._on_load_failed)
         self._webview.connect("notify::title", self._on_title_changed)
 
         toolbar_view = Adw.ToolbarView()
@@ -127,6 +130,39 @@ class RemoteDesktopWindow(Adw.ApplicationWindow):
         self.set_content(toolbar_view)
 
         self._webview.load_uri(self._initial_url)
+
+    def _on_load_changed(self, _webview: WebKit.WebView, event: WebKit.LoadEvent) -> None:
+        if event == WebKit.LoadEvent.FINISHED:
+            self._retried_load = False
+
+    def _on_load_failed(
+        self,
+        webview: WebKit.WebView,
+        _event: WebKit.LoadEvent,
+        failing_uri: str,
+        error: GLib.Error,
+    ) -> bool:
+        if not failing_uri or not _is_internal_url(failing_uri):
+            return False
+        if not self._retried_load:
+            self._retried_load = True
+            GLib.timeout_add(1500, lambda u=failing_uri: (webview.load_uri(u), False)[1])
+            return True
+        target = failing_uri.replace('"', "&quot;")
+        msg = (error.message if error is not None else "Connection refused").replace("<", "&lt;")
+        html = (
+            "<!doctype html><html><head><meta charset='utf-8'>"
+            "<style>body{margin:0;height:100vh;display:flex;flex-direction:column;align-items:center;"
+            "justify-content:center;background:#09090b;color:#f4f4f5;font-family:system-ui,sans-serif;"
+            "text-align:center;padding:24px}h2{margin:0 0 8px;font-size:18px}p{margin:0 0 20px;"
+            "color:#a1a1aa;font-size:13px;max-width:420px}button{background:#10b981;color:#052e16;"
+            "border:none;border-radius:12px;padding:10px 20px;font-weight:700;cursor:pointer;font-size:13px}"
+            "</style></head><body><h2>Waiting for Remote Desktop service…</h2>"
+            f"<p>{msg}</p><button onclick=\"location.href='{target}'\">Retry Connection</button>"
+            "</body></html>"
+        )
+        webview.load_html(html, failing_uri)
+        return True
 
     def _on_title_changed(self, webview: WebKit.WebView, _param: object) -> None:
         title = (webview.get_title() or "").strip()

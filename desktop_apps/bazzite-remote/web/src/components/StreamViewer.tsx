@@ -204,6 +204,8 @@ export function StreamViewer({
   const [connectionState, setConnectionState] = useState<'connecting' | 'streaming' | 'error'>(
     'connecting',
   );
+  const [connectAttempt, setConnectAttempt] = useState(0);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState(
     readOnly ? 'Joining live screen share…' : 'Connecting to Bazzite host…',
   );
@@ -370,8 +372,13 @@ const isQualityTier = profile.id === 'quality';
     [readOnly],
   );
 
-  // Connect WebSocket signaling + native RTCPeerConnection once per viewer mount.
+  // Connect WebSocket signaling + native RTCPeerConnection (re-runnable via connectAttempt).
   useEffect(() => {
+    setConnectionState('connecting');
+    setErrorCode(null);
+    setStatusMessage(
+      readOnly ? 'Joining live screen share…' : 'Connecting to host…',
+    );
     const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const params = new URLSearchParams({
       profile: profile.id,
@@ -440,9 +447,11 @@ const isQualityTier = profile.id === 'quality';
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'connected') {
         setConnectionState('streaming');
+        setErrorCode(null);
       } else if (pc.connectionState === 'failed') {
         setConnectionState('error');
-        setStatusMessage('WebRTC connection failed.');
+        setErrorCode('webrtc_failed');
+        setStatusMessage('WebRTC connection failed. Check that both devices can reach each other over Tailscale or the same Wi-Fi.');
       }
     };
 
@@ -476,6 +485,7 @@ const isQualityTier = profile.id === 'quality';
         }
       } else if (msg.type === 'error' && typeof msg.message === 'string') {
         setConnectionState('error');
+        setErrorCode(typeof msg.code === 'string' ? msg.code : null);
         setStatusMessage(msg.message);
       } else if (msg.type === 'offer' && typeof msg.sdp === 'string') {
         if (typeof msg.encoder === 'string') {
@@ -509,10 +519,21 @@ const isQualityTier = profile.id === 'quality';
 
     ws.onerror = () => {
       setConnectionState('error');
-      setStatusMessage('Signaling WebSocket error.');
+      setErrorCode((prev) => prev ?? 'ws_error');
+      setStatusMessage(
+        window.location.protocol === 'https:' && window.location.port === '8788'
+          ? 'Could not open encrypted Local HTTPS stream. Trust the Local Certificate (.crt) on this device or switch to Local HTTP (port 8789).'
+          : 'Signaling WebSocket error. Confirm the host service is running and reachable.',
+      );
     };
 
-    ws.onclose = () => {
+    ws.onclose = (event) => {
+      if (event.code === 4401) {
+        setConnectionState('error');
+        setErrorCode('lan_auth_required');
+        setStatusMessage('Your Local Wi-Fi session expired or the PIN was rotated. Go back and enter the current PIN or scan the QR code.');
+        return;
+      }
       setConnectionState((prev) => (prev === 'error' ? prev : 'error'));
       setStatusMessage((prev) => prev || 'Stream disconnected.');
     };
@@ -532,9 +553,9 @@ const isQualityTier = profile.id === 'quality';
         // Ignore.
       }
     };
-    // Intentionally connect once on mount; profile switches send live WS updates.
+    // Intentionally reconnect only when connectAttempt increments; profile switches send live WS updates.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [connectAttempt]);
 
   // Poll real WebRTC stats when the stats pill is enabled.
   useEffect(() => {
@@ -1809,13 +1830,59 @@ const isQualityTier = profile.id === 'quality';
             {profile.label} · {tierFpsLabel} · {tierBitrateLabel}
           </p>
           {connectionState === 'error' && (
-            <button
-              type="button"
-              onClick={() => void handleDisconnect()}
-              className="mt-2 rounded-xl border border-zinc-700 bg-zinc-800 px-4 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-700"
-            >
-              Back to Dashboard
-            </button>
+            <div className="mt-2 flex flex-col items-center gap-2.5">
+              {errorCode === 'ws_error' &&
+                typeof window !== 'undefined' &&
+                window.location.protocol === 'https:' &&
+                window.location.port === '8788' && (
+                  <div className="flex flex-wrap justify-center gap-2">
+                    <a
+                      href="/api/v1/lan/ca.crt"
+                      className="rounded-xl border border-emerald-500/35 bg-emerald-500/15 px-3.5 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25"
+                    >
+                      Download HTTPS Cert (.crt)
+                    </a>
+                    <a
+                      href={`http://${window.location.hostname}:8789/`}
+                      className="rounded-xl border border-zinc-700 bg-zinc-800 px-3.5 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-700"
+                    >
+                      Switch to HTTP (:8789)
+                    </a>
+                  </div>
+                )}
+
+              {(errorCode === 'portal_error' || errorCode === 'capture_error') && (
+                <p className="max-w-sm text-[11px] text-zinc-400">
+                  Tip: if this keeps happening, open the <strong className="text-zinc-200">Host</strong> tab and click{' '}
+                  <strong className="text-zinc-200">Approve Access</strong> to refresh KDE screen sharing permission.
+                </p>
+              )}
+
+              {errorCode === 'webrtc_failed' && (
+                <p className="max-w-sm text-[11px] text-zinc-400">
+                  Tip: confirm Tailscale is turned on (or both devices are on the same Wi-Fi network) and retry.
+                </p>
+              )}
+
+              <div className="flex flex-wrap justify-center gap-2">
+                {errorCode !== 'lan_auth_required' && errorCode !== 'share_expired' && (
+                  <button
+                    type="button"
+                    onClick={() => setConnectAttempt((n) => n + 1)}
+                    className="rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400"
+                  >
+                    Retry Connection
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleDisconnect()}
+                  className="rounded-xl border border-zinc-700 bg-zinc-800 px-4 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-700"
+                >
+                  Back to Dashboard
+                </button>
+              </div>
+            </div>
           )}
         </div>
       )}

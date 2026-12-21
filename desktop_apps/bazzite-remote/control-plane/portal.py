@@ -409,6 +409,230 @@ class PortalSession:
             raise TimeoutError(result["error"])
         return int(result["code"]), dict(result["data"])
 
+    def _clear_restore_token(self) -> None:
+        try:
+            self._token_path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.debug("Could not clear portal restore_token: %s", exc)
+
+    def _format_portal_error(self, exc: Exception) -> str:
+        msg = str(exc)
+        lowered = msg.lower()
+        if "serviceunknown" in lowered or "org.freedesktop.portal.desktop" in lowered:
+            return (
+                "KDE's screen-sharing portal (xdg-desktop-portal) isn't available. "
+                "Make sure you are signed into a KDE Wayland desktop session."
+            )
+        if "could not connect" in lowered or "dbus_session_bus_address" in lowered or "failed to execute child process" in lowered:
+            return (
+                "Cannot reach your desktop D-Bus session. Log in directly on the host desktop "
+                "(Wayland) and restart Remote Desktop."
+            )
+        if "notsupported" in lowered or "no such interface" in lowered:
+            return (
+                "This desktop session doesn't support RemoteDesktop + ScreenCast portals. "
+                "Switch to KDE Plasma (Wayland) or check xdg-desktop-portal-kde."
+            )
+        if "cannot persist" in lowered:
+            return (
+                "Your desktop rejected persistent screen-sharing permissions. "
+                "Click Approve Screen Sharing again after restarting Remote Desktop."
+            )
+        return msg
+
+    def invalidate_session(self) -> None:
+        """Close the active portal session & PipeWire FD while keeping the saved restore_token."""
+        self.release_all_inputs()
+        with self._lock:
+            bus = self._bus
+            session = self._session_handle
+            pw_fd = self._pipewire_fd
+            self._bus = None
+            self._session_handle = None
+            self._pipewire_fd = None
+            self._node_id = None
+            if self._state == "ready":
+                self._state = "idle"
+
+        if bus and session:
+            try:
+                bus.call_sync(
+                    PORTAL_BUS_NAME,
+                    session,
+                    SESSION_IFACE,
+                    "Close",
+                    None,
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    2_000,
+                    None,
+                )
+            except Exception:
+                pass
+        if pw_fd is not None:
+            try:
+                os.close(pw_fd)
+            except OSError:
+                pass
+
+    def _acquire_session_once(
+        self,
+        timeout_sec: float,
+        primary_hint: dict[str, int] | None,
+        use_restore_token: bool,
+    ) -> tuple[int, int, int, int]:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        sender = self._sender_prefix(bus)
+
+        # 1. RemoteDesktop.CreateSession
+        req_token = f"br_create_{secrets.token_hex(6)}"
+        ses_token = f"br_ses_{secrets.token_hex(6)}"
+        req_path = f"/org/freedesktop/portal/desktop/request/{sender}/{req_token}"
+        code, data = self._call_portal_request(
+            bus,
+            REMOTE_DESKTOP_IFACE,
+            "CreateSession",
+            GLib.Variant(
+                "(a{sv})",
+                (
+                    {
+                        "handle_token": GLib.Variant("s", req_token),
+                        "session_handle_token": GLib.Variant("s", ses_token),
+                    },
+                ),
+            ),
+            req_path,
+            timeout_sec=15.0,
+        )
+        if code != 0 or not data.get("session_handle"):
+            raise RuntimeError(f"CreateSession failed (code={code}).")
+        session_handle = str(data["session_handle"])
+
+        restore_token = self._load_restore_token() if use_restore_token else None
+
+        # 2. RemoteDesktop.SelectDevices (keyboard=1 | pointer=2 = 3, persist_mode=2)
+        req_token = f"br_dev_{secrets.token_hex(6)}"
+        req_path = f"/org/freedesktop/portal/desktop/request/{sender}/{req_token}"
+        dev_opts: dict[str, GLib.Variant] = {
+            "handle_token": GLib.Variant("s", req_token),
+            "types": GLib.Variant("u", 3),
+            "persist_mode": GLib.Variant("u", 2),
+        }
+        if restore_token:
+            dev_opts["restore_token"] = GLib.Variant("s", restore_token)
+
+        code, _ = self._call_portal_request(
+            bus,
+            REMOTE_DESKTOP_IFACE,
+            "SelectDevices",
+            GLib.Variant("(oa{sv})", (session_handle, dev_opts)),
+            req_path,
+            timeout_sec=15.0,
+        )
+        if code != 0:
+            raise RuntimeError(f"SelectDevices failed (code={code}).")
+
+        # 3. ScreenCast.SelectSources (monitor=1, embedded cursor=2; persist_mode belongs on SelectDevices)
+        req_token = f"br_src_{secrets.token_hex(6)}"
+        req_path = f"/org/freedesktop/portal/desktop/request/{sender}/{req_token}"
+        src_opts: dict[str, GLib.Variant] = {
+            "handle_token": GLib.Variant("s", req_token),
+            "types": GLib.Variant("u", 1),
+            "multiple": GLib.Variant("b", False),
+            "cursor_mode": GLib.Variant("u", 2),
+        }
+        code, _ = self._call_portal_request(
+            bus,
+            SCREENCAST_IFACE,
+            "SelectSources",
+            GLib.Variant("(oa{sv})", (session_handle, src_opts)),
+            req_path,
+            timeout_sec=15.0,
+        )
+        if code != 0:
+            raise RuntimeError(f"SelectSources failed (code={code}).")
+
+        # 4. RemoteDesktop.Start (triggers KDE prompt once; silent with valid restore_token)
+        req_token = f"br_start_{secrets.token_hex(6)}"
+        req_path = f"/org/freedesktop/portal/desktop/request/{sender}/{req_token}"
+        code, data = self._call_portal_request(
+            bus,
+            REMOTE_DESKTOP_IFACE,
+            "Start",
+            GLib.Variant(
+                "(osa{sv})",
+                (session_handle, "", {"handle_token": GLib.Variant("s", req_token)}),
+            ),
+            req_path,
+            timeout_sec=timeout_sec,
+        )
+        if code == 1:
+            raise PermissionError("Screen sharing was cancelled in the KDE permission dialog.")
+        if code != 0:
+            raise RuntimeError(f"Portal Start failed (code={code}).")
+
+        new_token = data.get("restore_token")
+        if isinstance(new_token, str) and new_token:
+            try:
+                self._save_restore_token(new_token)
+            except Exception as exc:
+                logger.warning("Could not save portal restore_token: %s", exc)
+
+        streams = data.get("streams") or []
+        if not streams:
+            raise RuntimeError("Portal did not return any ScreenCast streams.")
+        chosen = self._pick_primary_stream(streams, primary_hint)
+        node_id, props = chosen
+        node_id = int(node_id)
+        width = 1920
+        height = 1080
+        if isinstance(props, dict) and "size" in props:
+            size = props["size"]
+            if isinstance(size, (tuple, list)) and len(size) == 2:
+                width = max(1, int(size[0]))
+                height = max(1, int(size[1]))
+
+        # 5. ScreenCast.OpenPipeWireRemote -> PipeWire fd
+        reply, fd_list = bus.call_with_unix_fd_list_sync(
+            PORTAL_BUS_NAME,
+            PORTAL_OBJ_PATH,
+            SCREENCAST_IFACE,
+            "OpenPipeWireRemote",
+            GLib.Variant("(oa{sv})", (session_handle, {})),
+            GLib.VariantType.new("(h)"),
+            Gio.DBusCallFlags.NONE,
+            15_000,
+            None,
+            None,
+        )
+        fd_idx = reply.unpack()[0]
+        if fd_list is None:
+            raise RuntimeError("OpenPipeWireRemote did not return a file descriptor list.")
+        pw_fd = fd_list.get(fd_idx)
+
+        with self._lock:
+            self._bus = bus
+            self._session_handle = session_handle
+            self._pipewire_fd = pw_fd
+            self._node_id = node_id
+            self._width = width
+            self._height = height
+            self._crop_left = 0
+            self._crop_top = 0
+            self._view_width = width
+            self._view_height = height
+            self._state = "ready"
+            self._last_error = None
+
+        logger.info(
+            "Portal session ready (node_id=%s, %sx%s, fd=%s)",
+            node_id,
+            width,
+            height,
+            pw_fd,
+        )
+        return pw_fd, node_id, width, height
+
     def ensure_session(
         self,
         timeout_sec: float = 90.0,
@@ -421,164 +645,29 @@ class PortalSession:
             self._state = "prompting"
             self._last_error = None
 
+        had_restore_token = self._load_restore_token() is not None
         try:
-            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-            sender = self._sender_prefix(bus)
-
-            # 1. RemoteDesktop.CreateSession
-            req_token = f"br_create_{secrets.token_hex(6)}"
-            ses_token = f"br_ses_{secrets.token_hex(6)}"
-            req_path = f"/org/freedesktop/portal/desktop/request/{sender}/{req_token}"
-            code, data = self._call_portal_request(
-                bus,
-                REMOTE_DESKTOP_IFACE,
-                "CreateSession",
-                GLib.Variant(
-                    "(a{sv})",
-                    (
-                        {
-                            "handle_token": GLib.Variant("s", req_token),
-                            "session_handle_token": GLib.Variant("s", ses_token),
-                        },
-                    ),
-                ),
-                req_path,
-                timeout_sec=15.0,
-            )
-            if code != 0 or not data.get("session_handle"):
-                raise RuntimeError(f"CreateSession failed (code={code}).")
-            session_handle = str(data["session_handle"])
-
-            restore_token = self._load_restore_token()
-
-            # 2. RemoteDesktop.SelectDevices (keyboard=1 | pointer=2 = 3, persist_mode=2)
-            req_token = f"br_dev_{secrets.token_hex(6)}"
-            req_path = f"/org/freedesktop/portal/desktop/request/{sender}/{req_token}"
-            dev_opts: dict[str, GLib.Variant] = {
-                "handle_token": GLib.Variant("s", req_token),
-                "types": GLib.Variant("u", 3),
-                "persist_mode": GLib.Variant("u", 2),
-            }
-            if restore_token:
-                dev_opts["restore_token"] = GLib.Variant("s", restore_token)
-
-            code, _ = self._call_portal_request(
-                bus,
-                REMOTE_DESKTOP_IFACE,
-                "SelectDevices",
-                GLib.Variant("(oa{sv})", (session_handle, dev_opts)),
-                req_path,
-                timeout_sec=15.0,
-            )
-            if code != 0:
-                raise RuntimeError(f"SelectDevices failed (code={code}).")
-
-            # 3. ScreenCast.SelectSources (monitor=1, embedded cursor=2; persist_mode belongs on SelectDevices)
-            req_token = f"br_src_{secrets.token_hex(6)}"
-            req_path = f"/org/freedesktop/portal/desktop/request/{sender}/{req_token}"
-            src_opts: dict[str, GLib.Variant] = {
-                "handle_token": GLib.Variant("s", req_token),
-                "types": GLib.Variant("u", 1),
-                "multiple": GLib.Variant("b", False),
-                "cursor_mode": GLib.Variant("u", 2),
-            }
-            code, _ = self._call_portal_request(
-                bus,
-                SCREENCAST_IFACE,
-                "SelectSources",
-                GLib.Variant("(oa{sv})", (session_handle, src_opts)),
-                req_path,
-                timeout_sec=15.0,
-            )
-            if code != 0:
-                raise RuntimeError(f"SelectSources failed (code={code}).")
-
-            # 4. RemoteDesktop.Start (triggers KDE prompt once; silent with valid restore_token)
-            req_token = f"br_start_{secrets.token_hex(6)}"
-            req_path = f"/org/freedesktop/portal/desktop/request/{sender}/{req_token}"
-            code, data = self._call_portal_request(
-                bus,
-                REMOTE_DESKTOP_IFACE,
-                "Start",
-                GLib.Variant(
-                    "(osa{sv})",
-                    (session_handle, "", {"handle_token": GLib.Variant("s", req_token)}),
-                ),
-                req_path,
-                timeout_sec=timeout_sec,
-            )
-            if code == 1:
-                raise RuntimeError("Screen sharing was cancelled in the KDE permission dialog.")
-            if code != 0:
-                raise RuntimeError(f"Portal Start failed (code={code}).")
-
-            new_token = data.get("restore_token")
-            if isinstance(new_token, str) and new_token:
-                try:
-                    self._save_restore_token(new_token)
-                except Exception as exc:
-                    logger.warning("Could not save portal restore_token: %s", exc)
-
-            streams = data.get("streams") or []
-            if not streams:
-                raise RuntimeError("Portal did not return any ScreenCast streams.")
-            chosen = self._pick_primary_stream(streams, primary_hint)
-            node_id, props = chosen
-            node_id = int(node_id)
-            width = 1920
-            height = 1080
-            if isinstance(props, dict) and "size" in props:
-                size = props["size"]
-                if isinstance(size, (tuple, list)) and len(size) == 2:
-                    width = max(1, int(size[0]))
-                    height = max(1, int(size[1]))
-
-            # 5. ScreenCast.OpenPipeWireRemote -> PipeWire fd
-            reply, fd_list = bus.call_with_unix_fd_list_sync(
-                PORTAL_BUS_NAME,
-                PORTAL_OBJ_PATH,
-                SCREENCAST_IFACE,
-                "OpenPipeWireRemote",
-                GLib.Variant("(oa{sv})", (session_handle, {})),
-                GLib.VariantType.new("(h)"),
-                Gio.DBusCallFlags.NONE,
-                15_000,
-                None,
-                None,
-            )
-            fd_idx = reply.unpack()[0]
-            if fd_list is None:
-                raise RuntimeError("OpenPipeWireRemote did not return a file descriptor list.")
-            pw_fd = fd_list.get(fd_idx)
-
-            with self._lock:
-                self._bus = bus
-                self._session_handle = session_handle
-                self._pipewire_fd = pw_fd
-                self._node_id = node_id
-                self._width = width
-                self._height = height
-                self._crop_left = 0
-                self._crop_top = 0
-                self._view_width = width
-                self._view_height = height
-                self._state = "ready"
-                self._last_error = None
-
-            logger.info(
-                "Portal session ready (node_id=%s, %sx%s, fd=%s)",
-                node_id,
-                width,
-                height,
-                pw_fd,
-            )
-            return pw_fd, node_id, width, height
+            try:
+                return self._acquire_session_once(timeout_sec, primary_hint, use_restore_token=had_restore_token)
+            except PermissionError:
+                raise
+            except Exception as first_exc:
+                # Auto-recover once if a saved restore_token went stale after reboot/upgrade/monitor change.
+                if had_restore_token:
+                    logger.warning(
+                        "Portal restore_token failed (%s); clearing stale token and retrying cleanly.",
+                        first_exc,
+                    )
+                    self._clear_restore_token()
+                    return self._acquire_session_once(timeout_sec, primary_hint, use_restore_token=False)
+                raise
         except Exception as exc:
+            friendly = self._format_portal_error(exc)
             logger.exception("Portal authorization failed")
             with self._lock:
                 self._state = "error"
-                self._last_error = str(exc)
-            raise
+                self._last_error = friendly
+            raise RuntimeError(friendly) from exc
 
     @staticmethod
     def _pick_primary_stream(

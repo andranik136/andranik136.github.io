@@ -920,13 +920,14 @@ class PeerHandle:
 class StreamHub:
     """Broadcasts one shared PipeWire video + audio capture to 1 control + N watch peers."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_capture_broken: Callable[[], None] | None = None) -> None:
         self._encoder_kind, _ = detect_gst_encoder()
         self._relay: MediaRelay | None = None
         self._video_track: _PipeWireVideoTrack | None = None
         self._audio_track: _PipeWireAudioTrack | None = None
         self._peers: dict[str, PeerHandle] = {}
         self._reconfig_lock = asyncio.Lock()
+        self._on_capture_broken = on_capture_broken
 
     @property
     def encoder_kind(self) -> EncoderKind:
@@ -979,6 +980,14 @@ class StreamHub:
             self._relay = MediaRelay()
 
         if self._video_track is None:
+            def _handle_capture_error(msg: str) -> None:
+                if self._on_capture_broken is not None:
+                    try:
+                        self._on_capture_broken()
+                    except Exception:
+                        pass
+                self.broadcast_signal({"type": "error", "code": "capture_error", "message": msg})
+
             video = _PipeWireVideoTrack(
                 pipewire_fd=pipewire_fd,
                 node_id=node_id,
@@ -986,7 +995,7 @@ class StreamHub:
                 bitrate_kbps=bitrate_kbps,
                 encoder_kind=self._encoder_kind,
                 loop=loop,
-                on_error=lambda msg: self.broadcast_signal({"type": "error", "message": msg}),
+                on_error=_handle_capture_error,
                 source_width=source_width,
                 source_height=source_height,
                 max_width=max_width,
@@ -1098,12 +1107,13 @@ class StreamHub:
         async def _on_conn_state() -> None:
             logger.info("Peer %s (%s) connectionState=%s", peer_id, mode, pc.connectionState)
             if pc.connectionState == "failed" and not handle.closed:
-                on_signal({"type": "error", "message": "WebRTC peer connection failed."})
+                on_signal({"type": "error", "code": "webrtc_failed", "message": "WebRTC peer connection failed."})
 
         offer = await pc.createOffer()
         await pc.setLocalDescription(offer)
 
-        deadline = time.monotonic() + 1.5
+        # Keep ICE gathering snappy; local/LAN host candidates arrive immediately even if STUN is unreachable.
+        deadline = time.monotonic() + 0.8
         while pc.iceGatheringState != "complete" and time.monotonic() < deadline:
             await asyncio.sleep(0.05)
 

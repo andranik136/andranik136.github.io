@@ -27,6 +27,7 @@ from audio import HostAudioManager
 from display import DisplayManager, DisplayPresetId
 from lan import API_PORT as LAN_PRIMARY_PORT, LAN_COOKIE_MAX_AGE, LAN_COOKIE_NAME, LAN_HTTP_PORT, LAN_HTTPS_PORT, LanManager
 from portal import PortalSession
+from updater import UpdateManager
 from webrtc_streamer import PeerMode, StreamHub, detect_gst_encoder
 
 logger = logging.getLogger("bazzite_remote.api")
@@ -45,6 +46,13 @@ def _get_config_dir() -> Path:
     if configured:
         return Path(configured).expanduser().resolve()
     return (Path.home() / ".config" / "bazzite-remote").resolve()
+
+
+def _get_data_dir() -> Path:
+    configured = os.getenv("BAZZITE_REMOTE_DATA_DIR", "").strip()
+    if configured:
+        return Path(configured).expanduser().resolve()
+    return (Path.home() / ".local" / "share" / "bazzite-remote").resolve()
 
 
 def _get_api_env_path() -> Path:
@@ -130,6 +138,13 @@ class TailscaleInfo(BaseModel):
     hostname: str | None = None
     ipv4: str | None = None
     web_url: str | None = None
+    connected: bool = False
+    https_ready: bool = False
+    issue_code: str | None = None
+    issue_summary: str | None = None
+    help_url: str | None = None
+    help_label: str | None = None
+    manual_command: str | None = None
 
 
 class StreamProfile(BaseModel):
@@ -259,6 +274,10 @@ class SetupTailscaleResponse(BaseModel):
     tailscale_https_ready: bool = False
     tailscale_dns: str | None = None
     needs_operator: bool = False
+    issue_code: str | None = None
+    help_url: str | None = None
+    help_label: str | None = None
+    manual_command: str | None = None
     message: str
 
 
@@ -303,6 +322,27 @@ class ServiceRestartResponse(BaseModel):
     message: str
 
 
+class UpdateStatusResponse(BaseModel):
+    state: Literal[
+        "idle",
+        "checking",
+        "up_to_date",
+        "available",
+        "downloading",
+        "ready_to_restart",
+        "error",
+    ]
+    current_version: str
+    latest_version: str | None = None
+    downloaded_version: str | None = None
+    update_available: bool = False
+    progress: int = 0
+    message: str | None = None
+    checked_at: str | None = None
+    changelog_url: str
+    appimage_url: str | None = None
+
+
 class DisplayPresetInfo(BaseModel):
     id: DisplayPresetId
     label: str
@@ -330,6 +370,24 @@ class DisplayPresetRequest(BaseModel):
     auto_restore: bool | None = None
 
 
+class DiagnosticItem(BaseModel):
+    id: str
+    label: str
+    status: Literal["ok", "warn", "error"]
+    summary: str
+    detail: str | None = None
+    action_id: str | None = None
+    action_label: str | None = None
+    help_url: str | None = None
+    help_label: str | None = None
+    manual_command: str | None = None
+
+
+class DiagnosticsResponse(BaseModel):
+    overall: Literal["ok", "warn", "error"]
+    checks: list[DiagnosticItem]
+
+
 class ErrorResponse(BaseModel):
     detail: str
 
@@ -342,7 +400,8 @@ _portal = PortalSession(_get_portal_token_path())
 _display = DisplayManager(_get_config_dir())
 _audio = HostAudioManager(_get_config_dir())
 _lan = LanManager(_get_config_dir())
-_hub = StreamHub()
+_updater = UpdateManager(_get_data_dir(), _get_config_dir())
+_hub = StreamHub(on_capture_broken=_portal.invalidate_session)
 _stream_lock = asyncio.Lock()
 _share_state: dict[str, Any] = {
     "active": False,
@@ -493,9 +552,20 @@ async def _run_command_capture_partial(
 # Tailscale helpers
 # ---------------------------------------------------------------------------
 
-_ts_cache: dict[str, Any] = {"timestamp": 0.0, "hostname": None, "ipv4": None}
+_ts_cache: dict[str, Any] = {"timestamp": 0.0, "state": None}
+_TAILSCALE_CACHE_TTL_SECONDS = 15.0
+_TAILSCALE_ADMIN_DNS_URL = "https://login.tailscale.com/admin/dns"
+_TAILSCALE_ADMIN_MACHINES_URL = "https://login.tailscale.com/admin/machines"
+_TAILSCALE_INSTALL_LINUX_URL = "https://tailscale.com/download/linux"
 _TAILSCALE_AUTH_URL_RE = re.compile(r"https://login\.tailscale\.com/\S+")
 _GENERIC_AUTH_URL_RE = re.compile(r"https://[^\s]+(?:auth|login|register)[^\s]*", re.IGNORECASE)
+
+
+def _current_username() -> str:
+    try:
+        return pwd.getpwuid(os.getuid()).pw_name
+    except Exception:
+        return os.getenv("USER", "$USER") or "$USER"
 
 
 def _extract_auth_url(text: str) -> str | None:
@@ -508,137 +578,326 @@ def _extract_auth_url(text: str) -> str | None:
     return None
 
 
-def _invalidate_tailscale_cache(dns_name: str | None, ipv4: str | None) -> None:
-    _ts_cache["timestamp"] = time.monotonic()
-    _ts_cache["hostname"] = dns_name
-    _ts_cache["ipv4"] = ipv4
+def _invalidate_tailscale_cache(dns_name: str | None = None, ipv4: str | None = None) -> None:
+    _ts_cache["timestamp"] = 0.0
+    _ts_cache["state"] = None
+    if dns_name:
+        os.environ["TAILSCALE_HOSTNAME"] = dns_name
+    if ipv4:
+        os.environ["TAILSCALE_IPV4"] = ipv4
 
 
-def _read_tailscale_info() -> tuple[str | None, str | None]:
-    env_host = os.getenv("TAILSCALE_HOSTNAME", "").strip().rstrip(".") or None
-    env_ip = os.getenv("TAILSCALE_IPV4", "").strip() or None
-    if env_host and env_ip:
-        return env_host, env_ip
-
+def _inspect_tailscale(force: bool = False) -> dict[str, Any]:
+    """Inspect live Tailscale CLI/daemon/Serve state with a short cache."""
     now_mono = time.monotonic()
-    if (now_mono - _ts_cache["timestamp"]) < TAILSCALE_CACHE_TTL_SECONDS:
-        return (
-            env_host or _ts_cache["hostname"],
-            env_ip or _ts_cache["ipv4"],
-        )
+    cached = _ts_cache.get("state")
+    if not force and isinstance(cached, dict) and (now_mono - _ts_cache["timestamp"]) < _TAILSCALE_CACHE_TTL_SECONDS:
+        return dict(cached)
 
-    detected_host: str | None = None
-    detected_ip: str | None = None
-    if shutil.which("tailscale"):
+    state: dict[str, Any] = {
+        "installed": False,
+        "daemon_active": False,
+        "backend_state": "Unknown",
+        "connected": False,
+        "dns_name": None,
+        "ipv4": None,
+        "https_ready": False,
+        "magicdns_enabled": False,
+        "https_certs_enabled": False,
+        "auth_url": None,
+        "health": [],
+    }
+
+    tailscale = shutil.which("tailscale")
+    if not tailscale:
+        _ts_cache["timestamp"] = now_mono
+        _ts_cache["state"] = state
+        return dict(state)
+
+    state["installed"] = True
+
+    if shutil.which("systemctl"):
         try:
-            raw = subprocess.check_output(
-                ["tailscale", "status", "--json"],
+            res = subprocess.run(
+                ["systemctl", "is-active", "--quiet", "tailscaled.service"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=1.0,
+                check=False,
+            )
+            if res.returncode == 0:
+                state["daemon_active"] = True
+        except Exception:
+            pass
+
+    try:
+        proc = subprocess.run(
+            [tailscale, "status", "--json"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if proc.stdout.strip():
+            data = json.loads(proc.stdout)
+            if isinstance(data, dict):
+                state["daemon_active"] = True
+                backend_state = str(data.get("BackendState") or "Unknown")
+                state["backend_state"] = backend_state
+                state["connected"] = backend_state == "Running"
+                self_node = data.get("Self") or {}
+                dns_name = str(self_node.get("DNSName") or "").strip().rstrip(".") or None
+                state["dns_name"] = dns_name
+                for ip in self_node.get("TailscaleIPs") or []:
+                    if isinstance(ip, str) and "." in ip:
+                        state["ipv4"] = ip
+                        break
+                magic_suffix = str(data.get("MagicDNSSuffix") or "").strip()
+                state["magicdns_enabled"] = bool(magic_suffix or dns_name)
+                cert_domains = data.get("CertDomains") or []
+                state["https_certs_enabled"] = isinstance(cert_domains, list) and len(cert_domains) > 0
+                raw_auth = str(data.get("AuthURL") or "").strip()
+                state["auth_url"] = raw_auth or None
+                health = data.get("Health") or []
+                if isinstance(health, list):
+                    state["health"] = [str(item) for item in health if item]
+    except Exception:
+        pass
+
+    if state["daemon_active"] and state["connected"]:
+        try:
+            raw_serve = subprocess.check_output(
+                [tailscale, "serve", "status", "--json"],
                 stderr=subprocess.DEVNULL,
                 text=True,
-                timeout=0.5,
+                timeout=1.5,
             )
-            data = json.loads(raw)
-            self_node = data.get("Self") or {}
-            dns_name = (self_node.get("DNSName") or "").strip().rstrip(".")
-            if dns_name:
-                detected_host = dns_name
-            for ip in self_node.get("TailscaleIPs") or []:
-                if isinstance(ip, str) and "." in ip:
-                    detected_ip = ip
-                    break
+            sdata = json.loads(raw_serve)
+            if isinstance(sdata, dict):
+                web_map = sdata.get("Web") or {}
+                if isinstance(web_map, dict):
+                    for host_port, entry in web_map.items():
+                        if not isinstance(host_port, str) or not host_port.endswith(":443"):
+                            continue
+                        handlers = (entry or {}).get("Handlers") or {}
+                        root_proxy = str(((handlers.get("/") or {}).get("Proxy")) or "")
+                        if f":{API_PORT}" in root_proxy:
+                            state["https_ready"] = True
+                            break
         except Exception:
             pass
 
     _ts_cache["timestamp"] = now_mono
-    _ts_cache["hostname"] = detected_host
-    _ts_cache["ipv4"] = detected_ip
-    return (env_host or detected_host, env_ip or detected_ip)
+    _ts_cache["state"] = state
+    return dict(state)
+
+
+def _classify_tailscale_error(
+    combined_output: str,
+    timed_out: bool,
+    ts_state: dict[str, Any],
+) -> tuple[str, str, str | None, str | None, str | None, str | None, bool]:
+    """Return (issue_code, summary, auth_url, help_url, help_label, manual_command, needs_operator)."""
+    user = _current_username()
+    lowered = (combined_output or "").lower()
+    extracted_url = _extract_auth_url(combined_output or "")
+
+    if not ts_state.get("installed"):
+        return (
+            "ts_not_installed",
+            "Tailscale is not installed on this PC yet. Install it to connect from anywhere, or use Local Wi-Fi Only.",
+            None,
+            _TAILSCALE_INSTALL_LINUX_URL,
+            "Install Tailscale on Linux",
+            "ujust setup-tailscale",
+            False,
+        )
+
+    if (
+        "failed to connect to local tailscaled" in lowered
+        or "not running" in lowered
+        or not ts_state.get("daemon_active")
+    ):
+        return (
+            "ts_daemon_stopped",
+            "Tailscale is installed, but its background service (tailscaled) isn't running yet.",
+            None,
+            None,
+            None,
+            "sudo systemctl enable --now tailscaled",
+            True,
+        )
+
+    if (
+        "access denied" in lowered
+        or "serve config denied" in lowered
+        or "operator" in lowered
+    ):
+        return (
+            "ts_operator_required",
+            (
+                f"Tailscale is already installed, but your user '{user}' doesn't have permission "
+                "to configure Tailscale Serve HTTPS routes yet. This is a one-time Tailscale "
+                "security setting (not a bug with your install)."
+            ),
+            None,
+            None,
+            None,
+            f"sudo tailscale set --operator={user}",
+            True,
+        )
+
+    backend_state = str(ts_state.get("backend_state") or "")
+    if backend_state == "NeedsMachineAuth" or "needs machine auth" in lowered:
+        return (
+            "ts_needs_machine_auth",
+            "This PC is waiting for device approval in your Tailscale admin console before it can connect.",
+            None,
+            _TAILSCALE_ADMIN_MACHINES_URL,
+            "Approve Device in Tailscale Admin",
+            None,
+            False,
+        )
+
+    if backend_state == "NeedsLogin" or (not ts_state.get("connected") and extracted_url):
+        login_url = extracted_url or ts_state.get("auth_url")
+        return (
+            "ts_needs_login",
+            "Sign in or create a free Tailscale account in your browser to link this PC.",
+            login_url,
+            login_url,
+            "Sign In to Tailscale",
+            None,
+            False,
+        )
+
+    if "serve is not enabled" in lowered or (timed_out and extracted_url):
+        target_url = extracted_url or _TAILSCALE_ADMIN_DNS_URL
+        return (
+            "ts_serve_disabled",
+            (
+                "Tailscale Serve is not enabled on your Tailscale account (tailnet) yet. "
+                "Enable it once in your browser, then Remote Desktop will bind HTTPS automatically."
+            ),
+            target_url,
+            target_url,
+            "Enable Tailscale Serve",
+            None,
+            False,
+        )
+
+    if "magicdns" in lowered or (ts_state.get("connected") and not ts_state.get("magicdns_enabled")):
+        return (
+            "ts_magicdns_disabled",
+            (
+                "MagicDNS is disabled in your Tailscale DNS settings. "
+                "Turn on MagicDNS and HTTPS Certificates so Remote Desktop can create a private HTTPS URL."
+            ),
+            None,
+            _TAILSCALE_ADMIN_DNS_URL,
+            "Open Tailscale DNS Settings",
+            None,
+            False,
+        )
+
+    if (
+        "https is not enabled" in lowered
+        or "enable https" in lowered
+        or ("cert" in lowered and "not enabled" in lowered)
+        or (ts_state.get("connected") and not ts_state.get("https_certs_enabled"))
+    ):
+        return (
+            "ts_https_disabled",
+            (
+                "HTTPS Certificates are disabled on your Tailscale account. "
+                "Enable HTTPS Certificates in Tailscale DNS settings so iPhone/Android browsers trust the stream."
+            ),
+            None,
+            _TAILSCALE_ADMIN_DNS_URL,
+            "Enable HTTPS Certificates",
+            None,
+            False,
+        )
+
+    if timed_out:
+        return (
+            "ts_route_timeout",
+            (
+                "Timed out configuring Tailscale Serve. Make sure MagicDNS, HTTPS Certificates, and Serve "
+                "are enabled in your Tailscale admin console, then retry."
+            ),
+            None,
+            _TAILSCALE_ADMIN_DNS_URL,
+            "Open Tailscale DNS Settings",
+            f"sudo tailscale serve --bg --https=443 --set-path=/ http://127.0.0.1:{API_PORT}",
+            False,
+        )
+
+    if not ts_state.get("https_ready"):
+        return (
+            "ts_route_missing",
+            (
+                "Tailscale is connected, but the private HTTPS route to Remote Desktop isn't active yet. "
+                "Click Fix / Bind HTTPS Route (or Grant Permission if prompted)."
+            ),
+            None,
+            _TAILSCALE_ADMIN_DNS_URL,
+            "Tailscale DNS & HTTPS Settings",
+            f"sudo tailscale serve --bg --https=443 --set-path=/ http://127.0.0.1:{API_PORT}",
+            True,
+        )
+
+    return (
+        "ts_unknown",
+        combined_output or "Tailscale encountered an unexpected error.",
+        extracted_url,
+        _TAILSCALE_ADMIN_DNS_URL,
+        "Open Tailscale DNS Settings",
+        None,
+        False,
+    )
+
+
+def _read_tailscale_info() -> tuple[str | None, str | None]:
+    ts = _inspect_tailscale()
+    if ts["connected"] and (ts["dns_name"] or ts["ipv4"]):
+        return ts["dns_name"], ts["ipv4"]
+    return ts["dns_name"], ts["ipv4"]
 
 
 def _is_tailscale_daemon_active() -> bool:
-    if not shutil.which("tailscale"):
-        return False
-    try:
-        res = subprocess.run(
-            ["systemctl", "is-active", "--quiet", "tailscaled.service"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=1.0,
-            check=False,
-        )
-        if res.returncode == 0:
-            return True
-    except Exception:
-        pass
-    try:
-        res = subprocess.run(
-            ["tailscale", "status", "--json"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=1.0,
-            check=False,
-        )
-        return res.returncode == 0
-    except Exception:
-        return False
+    return bool(_inspect_tailscale()["daemon_active"])
 
 
 def _detect_tailscale_state() -> tuple[bool, str | None, str | None]:
-    if not shutil.which("tailscale"):
-        return False, None, None
-    try:
-        raw = subprocess.check_output(
-            ["tailscale", "status", "--json"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=1.0,
-        )
-        data = json.loads(raw)
-        connected = data.get("BackendState") == "Running"
-        self_node = data.get("Self") or {}
-        dns_name = (self_node.get("DNSName") or "").strip().rstrip(".") or None
-        ipv4: str | None = None
-        for ip in self_node.get("TailscaleIPs") or []:
-            if isinstance(ip, str) and "." in ip:
-                ipv4 = ip
-                break
-        return connected, dns_name, ipv4
-    except Exception:
-        return False, None, None
+    ts = _inspect_tailscale(force=True)
+    return bool(ts["connected"]), ts["dns_name"], ts["ipv4"]
 
 
 def _check_tailscale_https_ready() -> bool:
-    if not shutil.which("tailscale"):
-        return False
-    try:
-        raw = subprocess.check_output(
-            ["tailscale", "serve", "status", "--json"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=1.0,
-        )
-        data = json.loads(raw)
-        if not isinstance(data, dict) or not data:
-            return False
-        web_map = data.get("Web") or {}
-        if not isinstance(web_map, dict):
-            return False
-        for host_port, entry in web_map.items():
-            if not isinstance(host_port, str) or not host_port.endswith(":443"):
-                continue
-            handlers = (entry or {}).get("Handlers") or {}
-            root_proxy = str(((handlers.get("/") or {}).get("Proxy")) or "")
-            if f":{API_PORT}" in root_proxy:
-                return True
-        return False
-    except Exception:
-        return False
+    return bool(_inspect_tailscale(force=True)["https_ready"])
 
 
 class _TailscaleActionRequired(Exception):
-    def __init__(self, auth_url: str | None, message: str) -> None:
+    def __init__(
+        self,
+        *,
+        issue_code: str,
+        message: str,
+        auth_url: str | None = None,
+        help_url: str | None = None,
+        help_label: str | None = None,
+        manual_command: str | None = None,
+        needs_operator: bool = False,
+    ) -> None:
         super().__init__(message)
+        self.issue_code = issue_code
         self.auth_url = auth_url
+        self.help_url = help_url
+        self.help_label = help_label
+        self.manual_command = manual_command
+        self.needs_operator = needs_operator
         self.message = message
 
 
@@ -659,28 +918,26 @@ async def _configure_tailscale_serve(dns_name: str | None, ipv4: str | None) -> 
         timeout=6.0,
     )
     combined = "\n".join(part for part in (out_s, err_s) if part)
-    lowered = combined.lower()
-    maybe_url = _extract_auth_url(combined)
+    ts_state = await asyncio.to_thread(_inspect_tailscale, True)
 
-    if "serve is not enabled" in lowered or (timed_out and maybe_url):
-        raise _TailscaleActionRequired(
-            auth_url=maybe_url,
-            message="Enable Tailscale Serve once in your browser, then Bazzite Remote will bind HTTPS automatically.",
+    if rc_s == 0 and not timed_out and ts_state["https_ready"]:
+        return True
+
+    if rc_s != 0 or timed_out or not ts_state["https_ready"]:
+        issue_code, summary, auth_url, help_url, help_label, manual_cmd, needs_op = _classify_tailscale_error(
+            combined, timed_out, ts_state
         )
-    if "access denied" in lowered or "operator" in lowered:
-        raise PermissionError("Tailscale requires operator permission to configure HTTPS routes.")
-    if timed_out:
         raise _TailscaleActionRequired(
-            auth_url=None,
-            message="Timed out configuring Tailscale Serve. Ensure HTTPS / Serve is enabled in your Tailscale admin console and retry.",
-        )
-    if rc_s != 0:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=combined or "Failed to configure tailscale serve route for /.",
+            issue_code=issue_code,
+            message=summary,
+            auth_url=auth_url,
+            help_url=help_url,
+            help_label=help_label,
+            manual_command=manual_cmd,
+            needs_operator=needs_op,
         )
 
-    return _check_tailscale_https_ready()
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -830,12 +1087,33 @@ async def lan_auth_middleware(request: Request, call_next):
     summary="Get host, GPU encoder, KDE portal, session, and stream profile status",
 )
 async def get_status(request: Request) -> StatusResponse:
-    ts_hostname, ts_ipv4 = await asyncio.to_thread(_read_tailscale_info)
+    ts_state = await asyncio.to_thread(_inspect_tailscale)
+    ts_hostname = ts_state["dns_name"]
+    ts_ipv4 = ts_state["ipv4"]
+    ts_connected = bool(ts_state["connected"])
+    ts_https_ready = bool(ts_state["https_ready"])
+
     portal_status = _portal.get_status()
     is_lan = bool(getattr(request.state, "is_lan", False))
     lan_info = await asyncio.to_thread(_lan.get_info, include_secrets=not is_lan)
 
-    web_url = f"https://{ts_hostname}" if ts_hostname else None
+    web_url = f"https://{ts_hostname}" if (ts_connected and ts_https_ready and ts_hostname) else None
+    ts_issue_code: str | None = None
+    ts_issue_summary: str | None = None
+    ts_help_url: str | None = None
+    ts_help_label: str | None = None
+    ts_manual_cmd: str | None = None
+    if ts_state["installed"] and not (ts_connected and ts_https_ready):
+        (
+            ts_issue_code,
+            ts_issue_summary,
+            _,
+            ts_help_url,
+            ts_help_label,
+            ts_manual_cmd,
+            _,
+        ) = _classify_tailscale_error("", False, ts_state)
+
     host_label = socket.gethostname()
     if ts_hostname:
         host_label = ts_hostname.split(".", 1)[0]
@@ -855,18 +1133,234 @@ async def get_status(request: Request) -> StatusResponse:
             available=_audio.is_available(),
             host_muted=_audio.is_host_muted(),
         ),
-        screen_share=_build_screen_share_info(ts_hostname),
+        screen_share=_build_screen_share_info(ts_hostname if (ts_connected and ts_https_ready) else None),
         active_session=_detect_active_session(),
         tailscale=TailscaleInfo(
             hostname=ts_hostname,
             ipv4=ts_ipv4,
             web_url=web_url,
+            connected=ts_connected,
+            https_ready=ts_https_ready,
+            issue_code=ts_issue_code,
+            issue_summary=ts_issue_summary,
+            help_url=ts_help_url,
+            help_label=ts_help_label,
+            manual_command=ts_manual_cmd,
         ),
         lan=LanInfo(**lan_info),
         default_profile="standard",
         profiles=_default_profiles(),
         timestamp=_iso_utc(datetime.now(timezone.utc)),
     )
+
+
+@app.get(
+    "/api/v1/diagnostics",
+    response_model=DiagnosticsResponse,
+    tags=["Status"],
+    summary="Run self-diagnostics across Tailscale, LAN/firewall, KDE portal, video capture, and audio",
+)
+async def get_diagnostics() -> DiagnosticsResponse:
+    ts_state, lan_info = await asyncio.gather(
+        asyncio.to_thread(_inspect_tailscale, True),
+        asyncio.to_thread(_lan.get_info, include_secrets=False),
+    )
+    checks: list[DiagnosticItem] = []
+    lan_enabled = bool(lan_info["enabled"])
+
+    # 1. Tailscale check
+    if not ts_state["installed"]:
+        checks.append(
+            DiagnosticItem(
+                id="tailscale",
+                label="Tailscale (Remote Access)",
+                status="ok" if lan_enabled else "warn",
+                summary=(
+                    "Not installed (optional — Local Wi-Fi mode is active)."
+                    if lan_enabled
+                    else "Not installed on this PC yet."
+                ),
+                action_id="open_setup_wizard",
+                action_label="Open Setup Wizard",
+                help_url=_TAILSCALE_INSTALL_LINUX_URL,
+                help_label="Install Tailscale on Linux",
+                manual_command="ujust setup-tailscale",
+            )
+        )
+    elif ts_state["connected"] and ts_state["https_ready"]:
+        checks.append(
+            DiagnosticItem(
+                id="tailscale",
+                label="Tailscale HTTPS",
+                status="ok",
+                summary=f"Connected and serving https://{ts_state['dns_name']}" if ts_state["dns_name"] else "Connected and serving HTTPS.",
+            )
+        )
+    else:
+        issue_code, summary, _, help_url, help_label, manual_cmd, needs_op = _classify_tailscale_error(
+            "", False, ts_state
+        )
+        action_id: str | None = "setup_tailscale"
+        action_label: str | None = "Fix / Bind HTTPS Route"
+        if needs_op and issue_code in ("ts_daemon_stopped", "ts_operator_required"):
+            action_id = "grant_ts_operator"
+            action_label = "Start Tailscale" if issue_code == "ts_daemon_stopped" else "Grant Permission"
+        elif issue_code in ("ts_needs_login", "ts_needs_machine_auth", "ts_serve_disabled", "ts_https_disabled", "ts_magicdns_disabled"):
+            action_id = "setup_tailscale"
+            action_label = "Re-check & Bind"
+        checks.append(
+            DiagnosticItem(
+                id="tailscale",
+                label="Tailscale HTTPS",
+                status="warn" if lan_enabled else "error",
+                summary=summary,
+                detail=f"Backend state: {ts_state['backend_state']}" if ts_state["backend_state"] != "Unknown" else None,
+                action_id=action_id,
+                action_label=action_label,
+                help_url=help_url,
+                help_label=help_label,
+                manual_command=manual_cmd,
+            )
+        )
+
+    # 2. Local Wi-Fi & Firewall check
+    if lan_enabled:
+        if lan_info["firewall_needs_action"]:
+            checks.append(
+                DiagnosticItem(
+                    id="lan_firewall",
+                    label="Local Wi-Fi Firewall",
+                    status="warn",
+                    summary="Firewall is blocking TCP ports 8788 & 8789 for other devices on your Wi-Fi.",
+                    action_id="open_lan_firewall",
+                    action_label="Allow on Firewall",
+                    manual_command="sudo firewall-cmd --add-port=8788/tcp --add-port=8789/tcp --permanent && sudo firewall-cmd --reload",
+                )
+            )
+        elif not lan_info["ipv4"]:
+            checks.append(
+                DiagnosticItem(
+                    id="lan_network",
+                    label="Local Wi-Fi Network",
+                    status="warn",
+                    summary="No LAN IPv4 address detected. Connect this PC to Wi-Fi or Ethernet.",
+                )
+            )
+        elif lan_info["https_enabled"] and not lan_info["https_active"]:
+            checks.append(
+                DiagnosticItem(
+                    id="lan_https",
+                    label="Local HTTPS Listener",
+                    status="error",
+                    summary=lan_info["error"] or "Local HTTPS listener on port 8788 is not active.",
+                    action_id="restart_service",
+                    action_label="Restart Service",
+                )
+            )
+        else:
+            checks.append(
+                DiagnosticItem(
+                    id="lan",
+                    label="Local Wi-Fi Access",
+                    status="ok",
+                    summary=f"Active on {lan_info['https_url'] or lan_info['http_url']}.",
+                )
+            )
+
+    # 3. KDE Screen Sharing Portal check
+    portal_st = _portal.get_status()
+    if portal_st.has_restore_token or portal_st.state == "ready":
+        checks.append(
+            DiagnosticItem(
+                id="portal",
+                label="KDE Screen Sharing",
+                status="ok",
+                summary="Authorized and ready for silent reconnection.",
+            )
+        )
+    elif portal_st.state == "error":
+        checks.append(
+            DiagnosticItem(
+                id="portal",
+                label="KDE Screen Sharing",
+                status="error",
+                summary=portal_st.detail or "Screen sharing authorization failed.",
+                action_id="authorize_portal",
+                action_label="Retry Screen Sharing",
+            )
+        )
+    else:
+        checks.append(
+            DiagnosticItem(
+                id="portal",
+                label="KDE Screen Sharing",
+                status="warn",
+                summary="Approve the one-time KDE ScreenCast & Remote Input dialog on your desktop.",
+                action_id="authorize_portal",
+                action_label="Approve Screen Sharing",
+            )
+        )
+
+    # 4. GStreamer / Video capture check
+    try:
+        import gi
+        gi.require_version("Gst", "1.0")
+        from gi.repository import Gst
+        Gst.init(None)
+        missing_plugins = [
+            p for p in ("pipewiresrc", "videoconvert", "videorate", "appsink") if Gst.ElementFactory.find(p) is None
+        ]
+    except Exception:
+        missing_plugins = ["gstreamer"]
+
+    gpu = _detect_gpu()
+    if missing_plugins:
+        checks.append(
+            DiagnosticItem(
+                id="video_capture",
+                label="Video Capture Pipeline",
+                status="error",
+                summary=f"Missing GStreamer plugin(s): {', '.join(missing_plugins)}.",
+                detail="Install GStreamer PipeWire plugins (gst-plugin-pipewire / gstreamer1-plugins-base).",
+            )
+        )
+    else:
+        checks.append(
+            DiagnosticItem(
+                id="video_capture",
+                label="Video Capture & Encoder",
+                status="ok",
+                summary=f"Ready using {gpu.encoder.upper()} encoder.",
+            )
+        )
+
+    # 5. Audio passthrough check
+    if _audio.is_available():
+        checks.append(
+            DiagnosticItem(
+                id="audio",
+                label="Audio Passthrough",
+                status="ok",
+                summary="128 kbps Opus audio passthrough available.",
+            )
+        )
+    else:
+        checks.append(
+            DiagnosticItem(
+                id="audio",
+                label="Audio Passthrough",
+                status="warn",
+                summary="Audio passthrough unavailable (video-only mode). Check PulseAudio / PipeWire pactl.",
+            )
+        )
+
+    overall: Literal["ok", "warn", "error"] = "ok"
+    if any(c.status == "error" for c in checks):
+        overall = "error"
+    elif any(c.status == "warn" for c in checks):
+        overall = "warn"
+
+    return DiagnosticsResponse(overall=overall, checks=checks)
 
 
 @app.get(
@@ -920,57 +1414,76 @@ async def setup_tailscale() -> SetupTailscaleResponse:
     if not tailscale:
         raise HTTPException(
             status_code=status.HTTP_501_NOT_IMPLEMENTED,
-            detail="tailscale CLI is not installed or not in PATH on this host.",
+            detail="tailscale CLI is not installed on this host. Run 'ujust setup-tailscale' or use Local Wi-Fi Only mode.",
         )
 
-    daemon_active = await asyncio.to_thread(_is_tailscale_daemon_active)
-    if not daemon_active:
+    ts_state = await asyncio.to_thread(_inspect_tailscale, True)
+    if not ts_state["daemon_active"]:
+        issue_code, summary, auth_url, help_url, help_label, manual_cmd, needs_op = _classify_tailscale_error(
+            "", False, ts_state
+        )
         return SetupTailscaleResponse(
-            auth_url=None,
+            auth_url=auth_url,
             connected=False,
             tailscale_https_ready=False,
             tailscale_dns=None,
-            needs_operator=True,
-            message=(
-                "Tailscale isn't active on this PC yet. Click 'Start Tailscale & Sign In' "
-                "to start the background service and authorize your account."
-            ),
+            needs_operator=needs_op,
+            issue_code=issue_code,
+            help_url=help_url,
+            help_label=help_label,
+            manual_command=manual_cmd,
+            message=summary,
         )
 
-    connected, dns_name, ipv4 = await asyncio.to_thread(_detect_tailscale_state)
-    auth_url: str | None = None
+    connected = bool(ts_state["connected"])
+    dns_name = ts_state["dns_name"]
+    ipv4 = ts_state["ipv4"]
+    auth_url: str | None = ts_state["auth_url"]
 
     if not connected:
-        rc, stdout, stderr, _ = await _run_command_capture_partial(
+        if ts_state["backend_state"] == "NeedsMachineAuth":
+            issue_code, summary, _, help_url, help_label, manual_cmd, needs_op = _classify_tailscale_error(
+                "", False, ts_state
+            )
+            return SetupTailscaleResponse(
+                auth_url=None,
+                connected=False,
+                tailscale_https_ready=False,
+                tailscale_dns=dns_name,
+                needs_operator=needs_op,
+                issue_code=issue_code,
+                help_url=help_url,
+                help_label=help_label,
+                manual_command=manual_cmd,
+                message=summary,
+            )
+
+        rc, stdout, stderr, timed_out = await _run_command_capture_partial(
             [tailscale, "up", "--timeout=10s"],
             timeout=12.0,
         )
         combined = "\n".join(part for part in (stdout, stderr) if part)
-        auth_url = _extract_auth_url(combined)
-        connected, dns_name, ipv4 = await asyncio.to_thread(_detect_tailscale_state)
+        auth_url = _extract_auth_url(combined) or auth_url
+        ts_state = await asyncio.to_thread(_inspect_tailscale, True)
+        connected = bool(ts_state["connected"])
+        dns_name = ts_state["dns_name"]
+        ipv4 = ts_state["ipv4"]
 
-        if not connected and not auth_url and rc != 0:
-            lowered = combined.lower()
-            if (
-                "failed to connect to local tailscaled" in lowered
-                or "not running" in lowered
-                or "access denied" in lowered
-                or "operator" in lowered
-            ):
-                return SetupTailscaleResponse(
-                    auth_url=None,
-                    connected=False,
-                    tailscale_https_ready=False,
-                    tailscale_dns=dns_name,
-                    needs_operator=True,
-                    message=(
-                        "Tailscale isn't active on this PC yet. Click 'Start Tailscale & Sign In' "
-                        "to start the background service and authorize your account."
-                    ),
-                )
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=combined or "Failed to bring Tailscale up.",
+        if not connected and not auth_url and (rc != 0 or timed_out):
+            issue_code, summary, classified_url, help_url, help_label, manual_cmd, needs_op = _classify_tailscale_error(
+                combined, timed_out, ts_state
+            )
+            return SetupTailscaleResponse(
+                auth_url=classified_url,
+                connected=False,
+                tailscale_https_ready=False,
+                tailscale_dns=dns_name,
+                needs_operator=needs_op,
+                issue_code=issue_code,
+                help_url=help_url,
+                help_label=help_label,
+                manual_command=manual_cmd,
+                message=summary,
             )
 
     if not connected:
@@ -980,27 +1493,25 @@ async def setup_tailscale() -> SetupTailscaleResponse:
             tailscale_https_ready=False,
             tailscale_dns=dns_name,
             needs_operator=False,
+            issue_code="ts_needs_login",
+            help_url=auth_url,
+            help_label="Sign In to Tailscale",
             message="Sign in or create a free Tailscale account in your browser to link this PC.",
         )
 
     try:
         https_ready = await _configure_tailscale_serve(dns_name, ipv4)
-    except PermissionError as exc:
-        return SetupTailscaleResponse(
-            auth_url=None,
-            connected=True,
-            tailscale_https_ready=False,
-            tailscale_dns=dns_name,
-            needs_operator=True,
-            message=f"{exc} Click 'Grant Tailscale Permission' to approve via your desktop password prompt.",
-        )
     except _TailscaleActionRequired as exc:
         return SetupTailscaleResponse(
             auth_url=exc.auth_url,
             connected=True,
             tailscale_https_ready=False,
             tailscale_dns=dns_name,
-            needs_operator=False,
+            needs_operator=exc.needs_operator,
+            issue_code=exc.issue_code,
+            help_url=exc.help_url,
+            help_label=exc.help_label,
+            manual_command=exc.manual_command,
             message=exc.message,
         )
 
@@ -1028,18 +1539,18 @@ async def setup_tailscale() -> SetupTailscaleResponse:
         504: {"model": ErrorResponse, "description": "Timed out waiting for desktop authorization prompt"},
     },
     tags=["Setup"],
-    summary="Grant Tailscale operator permission via native Polkit prompt",
+    summary="Grant Tailscale operator permission and attempt HTTPS route binding via Polkit prompt",
 )
 async def grant_tailscale_operator() -> SetupTailscaleOperatorResponse:
     pkexec = shutil.which("pkexec")
     tailscale = shutil.which("tailscale")
+    username = _current_username()
     if not pkexec or not tailscale:
         raise HTTPException(
             status_code=status.HTTP_501_NOT_IMPLEMENTED,
-            detail="pkexec or tailscale CLI is not available on this host.",
+            detail=f"pkexec or tailscale CLI is not available. Run once in a terminal: sudo tailscale set --operator={username}",
         )
 
-    username = pwd.getpwuid(os.getuid()).pw_name
     try:
         rc, stdout, stderr = await _run_command(
             [
@@ -1048,7 +1559,14 @@ async def grant_tailscale_operator() -> SetupTailscaleOperatorResponse:
                 "-c",
                 "systemctl enable --now tailscaled.service >/dev/null 2>&1 || true; "
                 "for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S /run/tailscale/tailscaled.sock ] && break; sleep 0.5; done; "
-                '"$1" set --operator="$2"',
+                '"$1" set --operator="$2"; '
+                'if "$1" status >/dev/null 2>&1; then '
+                '  if command -v timeout >/dev/null 2>&1; then '
+                f'    timeout 5s "$1" serve --bg --https=443 --set-path=/ http://127.0.0.1:{API_PORT} >/dev/null 2>&1 || true; '
+                "  else "
+                f'    "$1" serve --bg --https=443 --set-path=/ http://127.0.0.1:{API_PORT} >/dev/null 2>&1 || true; '
+                "  fi; "
+                "fi",
                 "remote-desktop-ts-setup",
                 tailscale,
                 username,
@@ -1058,25 +1576,28 @@ async def grant_tailscale_operator() -> SetupTailscaleOperatorResponse:
     except asyncio.TimeoutError as exc:
         raise HTTPException(
             status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-            detail="Timed out waiting for the desktop authorization prompt.",
+            detail=f"Timed out waiting for the desktop prompt. Or run once in a terminal: sudo tailscale set --operator={username}",
         ) from exc
+
+    _invalidate_tailscale_cache()
 
     if rc in (126, 127):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Authorization was cancelled or denied in the system prompt.",
+            detail=f"Authorization was cancelled or denied. You can also run once in a terminal: sudo tailscale set --operator={username}",
         )
 
     if rc != 0:
+        detail = stderr or stdout or f"pkexec tailscale set exited with code {rc}."
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=stderr or stdout or f"pkexec tailscale set exited with code {rc}.",
+            detail=f"{detail} (Fallback command: sudo tailscale set --operator={username})",
         )
 
     return SetupTailscaleOperatorResponse(
         ok=True,
         operator=username,
-        message=f"Started Tailscale and granted operator permission to {username}.",
+        message=f"Tailscale started and operator permission granted to {username}.",
     )
 
 
@@ -1217,6 +1738,43 @@ async def restart_service() -> ServiceRestartResponse:
         start_new_session=True,
     )
     return ServiceRestartResponse(ok=True, message="Restarting Remote Desktop service…")
+
+
+# ---------------------------------------------------------------------------
+# GitHub self-update endpoints (/api/v1/update/*)
+# ---------------------------------------------------------------------------
+
+
+@app.get(
+    "/api/v1/update/status",
+    response_model=UpdateStatusResponse,
+    tags=["Updates"],
+    summary="Get cached GitHub update status without making a network request",
+)
+async def get_update_status() -> UpdateStatusResponse:
+    return UpdateStatusResponse(**_updater.get_status())
+
+
+@app.post(
+    "/api/v1/update/check",
+    response_model=UpdateStatusResponse,
+    tags=["Updates"],
+    summary="Check the latest Remote Desktop version on GitHub",
+)
+async def check_for_updates() -> UpdateStatusResponse:
+    data = await _updater.check_for_updates()
+    return UpdateStatusResponse(**data)
+
+
+@app.post(
+    "/api/v1/update/download",
+    response_model=UpdateStatusResponse,
+    tags=["Updates"],
+    summary="Download and stage the latest Remote Desktop update from GitHub",
+)
+async def download_update() -> UpdateStatusResponse:
+    data = await _updater.download_and_stage_update()
+    return UpdateStatusResponse(**data)
 
 
 @app.get(
@@ -1568,7 +2126,11 @@ async def stream_websocket(websocket: WebSocket) -> None:
         if not _lan.verify_session_cookie(websocket.cookies.get(LAN_COOKIE_NAME)):
             await _safe_ws_send(
                 websocket,
-                {"type": "error", "message": "Local network authentication required."},
+                {
+                    "type": "error",
+                    "code": "lan_auth_required",
+                    "message": "Local network authentication required.",
+                },
             )
             await websocket.close(code=4401)
             return
@@ -1586,7 +2148,11 @@ async def stream_websocket(websocket: WebSocket) -> None:
         if not share_active or not share_token or not secrets.compare_digest(token, share_token):
             await _safe_ws_send(
                 websocket,
-                {"type": "error", "message": "Screen share is not active or this link has expired."},
+                {
+                    "type": "error",
+                    "code": "share_expired",
+                    "message": "Screen share is not active or this link has expired.",
+                },
             )
             await websocket.close(code=1008)
             return
@@ -1599,9 +2165,11 @@ async def stream_websocket(websocket: WebSocket) -> None:
             _portal.dispatch_input(msg)
 
     joined = False
+    error_code = "portal_error"
     try:
         await _safe_ws_send(websocket, {"type": "status", "message": "Requesting KDE screen sharing…"})
         primary_hint = await asyncio.to_thread(_display.get_primary_output_hint)
+        portal_was_cached = _portal.get_status().state == "ready"
         pw_fd, node_id, width, height = await asyncio.to_thread(
             _portal.ensure_session, 90.0, primary_hint
         )
@@ -1626,12 +2194,17 @@ async def stream_websocket(websocket: WebSocket) -> None:
         else:
             desired_mute_host = bool(_share_state["mute_host_audio"])
 
+        error_code = "capture_error"
         async with _stream_lock:
             if mode == "watch":
                 if not _share_state["active"]:
                     await _safe_ws_send(
                         websocket,
-                        {"type": "error", "message": "Host stopped screen sharing."},
+                        {
+                            "type": "error",
+                            "code": "share_expired",
+                            "message": "Host stopped screen sharing.",
+                        },
                     )
                     await websocket.close(code=1000)
                     return
@@ -1647,24 +2220,53 @@ async def stream_websocket(websocket: WebSocket) -> None:
             else:
                 audio_device = None
 
-            await _hub.add_peer(
-                peer_id=peer_id,
-                mode=mode,
-                pipewire_fd=pw_fd,
-                node_id=node_id,
-                fps=fps,
-                bitrate_kbps=bitrate_kbps,
-                audio_device=audio_device,
-                on_signal=_send_signal,
-                on_input=_handle_input if mode == "control" else None,
-                source_width=width,
-                source_height=height,
-                max_width=max_width,
-                max_height=max_height,
-                crop_resolver=_display.get_primary_monitor_crop,
-                on_source_geometry=_portal.set_pointer_region,
-            )
+            try:
+                await _hub.add_peer(
+                    peer_id=peer_id,
+                    mode=mode,
+                    pipewire_fd=pw_fd,
+                    node_id=node_id,
+                    fps=fps,
+                    bitrate_kbps=bitrate_kbps,
+                    audio_device=audio_device,
+                    on_signal=_send_signal,
+                    on_input=_handle_input if mode == "control" else None,
+                    source_width=width,
+                    source_height=height,
+                    max_width=max_width,
+                    max_height=max_height,
+                    crop_resolver=_display.get_primary_monitor_crop,
+                    on_source_geometry=_portal.set_pointer_region,
+                )
+            except Exception as first_err:
+                if not portal_was_cached:
+                    raise
+                # Self-heal stale PipeWire FD by re-opening portal session once transparently.
+                logger.warning("Cached portal session failed (%s); refreshing session and retrying once.", first_err)
+                await asyncio.to_thread(_portal.invalidate_session)
+                pw_fd, node_id, width, height = await asyncio.to_thread(
+                    _portal.ensure_session, 90.0, primary_hint
+                )
+                await _hub.add_peer(
+                    peer_id=peer_id,
+                    mode=mode,
+                    pipewire_fd=pw_fd,
+                    node_id=node_id,
+                    fps=fps,
+                    bitrate_kbps=bitrate_kbps,
+                    audio_device=audio_device,
+                    on_signal=_send_signal,
+                    on_input=_handle_input if mode == "control" else None,
+                    source_width=width,
+                    source_height=height,
+                    max_width=max_width,
+                    max_height=max_height,
+                    crop_resolver=_display.get_primary_monitor_crop,
+                    on_source_geometry=_portal.set_pointer_region,
+                )
             joined = True
+
+        error_code = "webrtc_failed"
 
         _hub.broadcast_signal({"type": "viewers", "count": _hub.viewer_count()})
 
@@ -1708,7 +2310,7 @@ async def stream_websocket(websocket: WebSocket) -> None:
         pass
     except Exception as exc:
         logger.exception("WebRTC stream session error")
-        await _safe_ws_send(websocket, {"type": "error", "message": str(exc)})
+        await _safe_ws_send(websocket, {"type": "error", "code": error_code, "message": str(exc)})
     finally:
         if mode == "control":
             _portal.release_all_inputs()

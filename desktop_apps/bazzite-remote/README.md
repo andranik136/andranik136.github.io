@@ -6,13 +6,13 @@ Stream and control your **Bazzite Linux (KDE Wayland)** desktop from your phone,
 
 ## Option 1: AppImage Install (Recommended — Easiest)
 
-No terminal commands needed. Everything is bundled in a single file (`RemoteDesktop-1.5.0-x86_64.AppImage`).
+No terminal commands needed. Everything is bundled in a single file (`RemoteDesktop-1.6.0-x86_64.AppImage`).
 
-1. **Download** `RemoteDesktop-1.5.0-x86_64.AppImage`.
+1. **Download** `RemoteDesktop-1.6.0-x86_64.AppImage`.
 2. **Make it runnable** (pick either way):
-   - **Using AppImage Installer (easiest on Bazzite):** Drag and drop `RemoteDesktop-1.5.0-x86_64.AppImage` into AppImage Installer, click **Install**, then launch **Remote Desktop** from your KDE Application Launcher.
-   - **Directly in Dolphin:** Right-click `RemoteDesktop-1.5.0-x86_64.AppImage` → **Properties** → **Permissions** → check **Is executable** → click **OK** → double-click the file.
-     *(Or in a terminal: `chmod +x RemoteDesktop-1.5.0-x86_64.AppImage && ./RemoteDesktop-1.5.0-x86_64.AppImage`)*
+   - **Using AppImage Installer (easiest on Bazzite):** Drag and drop `RemoteDesktop-1.6.0-x86_64.AppImage` into AppImage Installer, click **Install**, then launch **Remote Desktop** from your KDE Application Launcher.
+   - **Directly in Dolphin:** Right-click `RemoteDesktop-1.6.0-x86_64.AppImage` → **Properties** → **Permissions** → check **Is executable** → click **OK** → double-click the file.
+     *(Or in a terminal: `chmod +x RemoteDesktop-1.6.0-x86_64.AppImage && ./RemoteDesktop-1.6.0-x86_64.AppImage`)*
 3. **Click _Install & Launch_** in the Remote Desktop setup window.
    - Installs everything in your home folder (`~/.local/share/bazzite-remote/`).
    - Adds a **Remote Desktop** icon to your KDE menu, Desktop, and system tray.
@@ -80,11 +80,11 @@ cd remote-desktop
 You can also run the AppImage from a terminal with flags:
 
 ```bash
-./RemoteDesktop-1.5.0-x86_64.AppImage --setup       # Open the installer / management GUI
-./RemoteDesktop-1.5.0-x86_64.AppImage --install     # Install or update directly in terminal
-./RemoteDesktop-1.5.0-x86_64.AppImage --open        # Start services and open the dashboard
-./RemoteDesktop-1.5.0-x86_64.AppImage --status      # Check service status & Tailscale URL
-./RemoteDesktop-1.5.0-x86_64.AppImage --uninstall   # Cleanly remove all user-space files & services
+./RemoteDesktop-1.6.0-x86_64.AppImage --setup       # Open the installer / management GUI
+./RemoteDesktop-1.6.0-x86_64.AppImage --install     # Install or update directly in terminal
+./RemoteDesktop-1.6.0-x86_64.AppImage --open        # Start services and open the dashboard
+./RemoteDesktop-1.6.0-x86_64.AppImage --status      # Check service status & Tailscale URL
+./RemoteDesktop-1.6.0-x86_64.AppImage --uninstall   # Cleanly remove all user-space files & services
 ```
 
 Or use standard `systemd --user` commands:
@@ -109,7 +109,8 @@ tailscale serve status
   1. Confirm both devices are signed into the **same Tailscale account**.
   2. Run `tailscale serve status` on the host — it should show `/` proxying to `http://127.0.0.1:8787`.
   3. If prompted for operator permission in the setup wizard, click **Grant Permission** (or run `sudo tailscale set --operator=$USER` once).
-- **Still stuck?** Open `./RemoteDesktop-1.5.0-x86_64.AppImage --setup` and expand **Installation Log**, or check `journalctl --user -u bazzite-remote-api.service -n 50`.
+- **Still stuck?** Open `./RemoteDesktop-1.6.0-x86_64.AppImage --setup` and expand **Installation Log**, or check `journalctl --user -u bazzite-remote-api.service -n 50`.
+- **In-app Updates & Diagnostics:** Open the **Host** tab to check GitHub for newer versions (**Software Update** → **Download Update** → **Restart App**) or use the **Action Needed** troubleshooter for one-click Tailscale/firewall/portal fixes.
 
 ---
 

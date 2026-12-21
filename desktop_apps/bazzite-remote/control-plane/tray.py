@@ -165,9 +165,8 @@ class BazziteRemoteTray:
     def _resolve_url(self) -> str:
         if self._web_url:
             return self._web_url
-        env_host = _read_env_hostname()
-        if env_host:
-            return f"https://{env_host}/"
+        if getattr(self, "_lan_url", None):
+            return str(self._lan_url)
         return f"{API_BASE}/"
 
     def _on_poll_timer(self) -> bool:
@@ -201,7 +200,14 @@ class BazziteRemoteTray:
         self._encoder = str(gpu.get("encoder") or "auto").upper()
         self._active_session = str(data.get("active_session") or "desktop")
         ts = data.get("tailscale") or {}
-        self._web_url = ts.get("web_url") or None
+        self._web_url = (ts.get("web_url") if ts.get("https_ready", True) else None) or None
+        lan = data.get("lan") or {}
+        self._lan_url = None
+        if lan.get("enabled"):
+            if lan.get("https_active") and lan.get("https_url"):
+                self._lan_url = lan["https_url"]
+            elif lan.get("http_active") and lan.get("http_url"):
+                self._lan_url = lan["http_url"]
         portal = data.get("portal") or {}
         self._portal_ready = bool(portal.get("has_restore_token") or portal.get("state") == "ready")
 

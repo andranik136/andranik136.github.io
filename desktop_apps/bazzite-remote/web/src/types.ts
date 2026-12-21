@@ -23,6 +23,13 @@ export interface TailscaleInfo {
   hostname: string | null;
   ipv4: string | null;
   web_url: string | null;
+  connected?: boolean;
+  https_ready?: boolean;
+  issue_code?: string | null;
+  issue_summary?: string | null;
+  help_url?: string | null;
+  help_label?: string | null;
+  manual_command?: string | null;
 }
 
 export interface StreamProfile {
@@ -144,7 +151,31 @@ export interface SetupTailscaleResponse {
   tailscale_https_ready: boolean;
   tailscale_dns: string | null;
   needs_operator: boolean;
+  issue_code?: string | null;
+  help_url?: string | null;
+  help_label?: string | null;
+  manual_command?: string | null;
   message: string;
+}
+
+export type DiagnosticStatus = 'ok' | 'warn' | 'error';
+
+export interface DiagnosticItem {
+  id: string;
+  label: string;
+  status: DiagnosticStatus;
+  summary: string;
+  detail: string | null;
+  action_id: string | null;
+  action_label: string | null;
+  help_url: string | null;
+  help_label: string | null;
+  manual_command: string | null;
+}
+
+export interface DiagnosticsResponse {
+  overall: DiagnosticStatus;
+  checks: DiagnosticItem[];
 }
 
 export interface SetupTailscaleOperatorResponse {
@@ -186,6 +217,28 @@ export interface PowerResponse {
 export interface ServiceRestartResponse {
   ok: boolean;
   message: string;
+}
+
+export type UpdateState =
+  | 'idle'
+  | 'checking'
+  | 'up_to_date'
+  | 'available'
+  | 'downloading'
+  | 'ready_to_restart'
+  | 'error';
+
+export interface UpdateStatusResponse {
+  state: UpdateState;
+  current_version: string;
+  latest_version: string | null;
+  downloaded_version: string | null;
+  update_available: boolean;
+  progress: number;
+  message: string | null;
+  checked_at: string | null;
+  changelog_url: string;
+  appimage_url: string | null;
 }
 
 export interface ApiErrorPayload {

@@ -67,9 +67,10 @@ main() {
     fi
 
     log "Enabling and starting bazzite-remote-tray.service..."
-    systemctl --user daemon-reload
-    systemctl --user enable bazzite-remote-tray.service
-    systemctl --user restart bazzite-remote-tray.service
+    systemctl --user daemon-reload || true
+    if ! (systemctl --user enable bazzite-remote-tray.service && systemctl --user restart bazzite-remote-tray.service); then
+        printf '[bazzite-remote-desktop] WARN: System tray icon service could not start (continuing; the app and web dashboard still work).\n' >&2
+    fi
 
     log "KDE desktop integration complete:"
     log "  Launcher: ${APPS_DIR}/bazzite-remote.desktop"

@@ -4,10 +4,10 @@
     "title": "Remote Desktop",
     "date": "December 2026",
     "category": "Desktop Apps",
-    "description": "A single-file AppImage remote desktop & iOS-ready PWA for Bazzite Linux (KDE Wayland) over Tailscale HTTPS or Local Wi-Fi (no Tailscale required, with built-in Local HTTPS, CA certificate, and 6-digit PIN/QR auth) — zero terminal commands, Node.js, or Podman required. Launches in a native GTK 4 / WebKit desktop window, features an animated quality dial with live mid-stream switching (1080p / 1440p / 4K caps) and primary-display isolation on multi-monitor setups, streams with hardware GPU H.264 (NVENC / VAAPI) and 128 kbps Opus audio passthrough with host speaker mute, supports multi-viewer read-only screen sharing, matches iPad & iPhone screen aspect ratios (auto-restoring on disconnect), and includes pinch-to-zoom, trackpad acceleration, sensitivity slider, evdev remote keyboard, and KDE system tray.",
+    "description": "A single-file AppImage remote desktop & iOS-ready PWA for Bazzite Linux (KDE Wayland) over Tailscale HTTPS or Local Wi-Fi (no Tailscale required, with built-in Local HTTPS, CA certificate, and 6-digit PIN/QR auth) — zero terminal commands, Node.js, or Podman required. Launches in a native GTK 4 / WebKit desktop window, features an animated quality dial with live mid-stream switching (1080p / 1440p / 4K caps), primary-display isolation on multi-monitor setups, built-in GitHub auto-updates with one-click restart, self-diagnostics & guided Tailscale/firewall recovery, hardware GPU H.264 (NVENC / VAAPI) and 128 kbps Opus audio passthrough with host speaker mute, multi-viewer read-only screen sharing, iPad & iPhone screen aspect ratios (auto-restoring on disconnect), pinch-to-zoom, trackpad acceleration, evdev remote keyboard, and KDE system tray.",
     "image": "/media/project-previews/remote-desktop.png",
-    "link": "/desktop_apps/RemoteDesktop-1.5.0-x86_64.AppImage",
-    "downloadName": "RemoteDesktop-1.5.0-x86_64.AppImage"
+    "link": "/desktop_apps/RemoteDesktop-1.6.0-x86_64.AppImage",
+    "downloadName": "RemoteDesktop-1.6.0-x86_64.AppImage"
   },
   {
     "id": 39,

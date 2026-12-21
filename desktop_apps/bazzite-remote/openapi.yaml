@@ -42,6 +42,58 @@ paths:
               schema:
                 $ref: "#/components/schemas/StatusResponse"
 
+  /api/v1/diagnostics:
+    get:
+      operationId: getDiagnostics
+      tags: [Status]
+      summary: Run self-diagnostics across Tailscale, LAN/firewall, KDE portal, video capture, and audio
+      responses:
+        "200":
+          description: Structured diagnostic check results with optional recovery actions and help links
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DiagnosticsResponse"
+
+  /api/v1/update/status:
+    get:
+      operationId: getUpdateStatus
+      tags: [Updates]
+      summary: Get cached GitHub update status without making a network request
+      responses:
+        "200":
+          description: Current cached update status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UpdateStatusResponse"
+
+  /api/v1/update/check:
+    post:
+      operationId: checkForUpdates
+      tags: [Updates]
+      summary: Check the latest Remote Desktop version on GitHub
+      responses:
+        "200":
+          description: Result of GitHub version check
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UpdateStatusResponse"
+
+  /api/v1/update/download:
+    post:
+      operationId: downloadUpdate
+      tags: [Updates]
+      summary: Download and stage the latest Remote Desktop update from GitHub
+      responses:
+        "200":
+          description: Staged update status (restart required to apply)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UpdateStatusResponse"
+
   /api/v1/setup/state:
     get:
       operationId: getSetupState
@@ -535,6 +587,66 @@ components:
           type: [string, "null"]
         web_url:
           type: [string, "null"]
+        connected:
+          type: boolean
+          default: false
+        https_ready:
+          type: boolean
+          default: false
+        issue_code:
+          type: [string, "null"]
+        issue_summary:
+          type: [string, "null"]
+        help_url:
+          type: [string, "null"]
+        help_label:
+          type: [string, "null"]
+        manual_command:
+          type: [string, "null"]
+
+    DiagnosticItem:
+      type: object
+      required:
+        - id
+        - label
+        - status
+        - summary
+      properties:
+        id:
+          type: string
+        label:
+          type: string
+        status:
+          type: string
+          enum: [ok, warn, error]
+        summary:
+          type: string
+        detail:
+          type: [string, "null"]
+        action_id:
+          type: [string, "null"]
+        action_label:
+          type: [string, "null"]
+        help_url:
+          type: [string, "null"]
+        help_label:
+          type: [string, "null"]
+        manual_command:
+          type: [string, "null"]
+
+    DiagnosticsResponse:
+      type: object
+      required:
+        - overall
+        - checks
+      properties:
+        overall:
+          type: string
+          enum: [ok, warn, error]
+        checks:
+          type: array
+          items:
+            $ref: "#/components/schemas/DiagnosticItem"
 
     StreamProfile:
       type: object
@@ -670,6 +782,14 @@ components:
         needs_operator:
           type: boolean
           default: false
+        issue_code:
+          type: [string, "null"]
+        help_url:
+          type: [string, "null"]
+        help_label:
+          type: [string, "null"]
+        manual_command:
+          type: [string, "null"]
         message:
           type: string
 
@@ -771,6 +891,37 @@ components:
           type: boolean
         message:
           type: string
+
+    UpdateStatusResponse:
+      type: object
+      required:
+        - state
+        - current_version
+        - changelog_url
+      properties:
+        state:
+          type: string
+          enum: [idle, checking, up_to_date, available, downloading, ready_to_restart, error]
+        current_version:
+          type: string
+        latest_version:
+          type: [string, "null"]
+        downloaded_version:
+          type: [string, "null"]
+        update_available:
+          type: boolean
+          default: false
+        progress:
+          type: integer
+          default: 0
+        message:
+          type: [string, "null"]
+        checked_at:
+          type: [string, "null"]
+        changelog_url:
+          type: string
+        appimage_url:
+          type: [string, "null"]
 
     AudioInfo:
       type: object

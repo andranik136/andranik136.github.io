@@ -1,6 +1,7 @@
 import type {
   ApiErrorPayload,
   AudioInfo,
+  DiagnosticsResponse,
   DisplayPresetRequest,
   DisplayPresetsResponse,
   HostAudioMuteRequest,
@@ -21,6 +22,7 @@ import type {
   SetupTailscaleResponse,
   StartScreenShareRequest,
   StatusResponse,
+  UpdateStatusResponse,
 } from './types';
 
 export class ApiError extends Error {
@@ -82,6 +84,10 @@ export function fetchStatus(signal?: AbortSignal): Promise<StatusResponse> {
   return requestJson<StatusResponse>('/api/v1/status', { signal });
 }
 
+export function fetchDiagnostics(signal?: AbortSignal): Promise<DiagnosticsResponse> {
+  return requestJson<DiagnosticsResponse>('/api/v1/diagnostics', { signal });
+}
+
 export function fetchSetupState(signal?: AbortSignal): Promise<SetupStateResponse> {
   return requestJson<SetupStateResponse>('/api/v1/setup/state', { signal });
 }
@@ -120,6 +126,22 @@ export function triggerPowerAction(action: PowerAction): Promise<PowerResponse> 
 
 export function restartHostService(): Promise<ServiceRestartResponse> {
   return requestJson<ServiceRestartResponse>('/api/v1/service/restart', {
+    method: 'POST',
+  });
+}
+
+export function fetchUpdateStatus(signal?: AbortSignal): Promise<UpdateStatusResponse> {
+  return requestJson<UpdateStatusResponse>('/api/v1/update/status', { signal });
+}
+
+export function checkForUpdates(): Promise<UpdateStatusResponse> {
+  return requestJson<UpdateStatusResponse>('/api/v1/update/check', {
+    method: 'POST',
+  });
+}
+
+export function downloadUpdate(): Promise<UpdateStatusResponse> {
+  return requestJson<UpdateStatusResponse>('/api/v1/update/download', {
     method: 'POST',
   });
 }
