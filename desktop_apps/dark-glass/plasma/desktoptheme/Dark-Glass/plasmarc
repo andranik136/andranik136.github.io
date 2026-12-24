@@ -1,0 +1,17 @@
+[Wallpaper]
+defaultWallpaperTheme=DarkGlass
+defaultFileSuffix=.jpg
+defaultWidth=3840
+defaultHeight=2160
+
+[AdaptiveTransparency]
+enabled=true
+
+[ContrastEffect]
+enabled=true
+contrast=0.35
+intensity=0.25
+saturation=1.4
+
+[BlurBehindEffect]
+enabled=true

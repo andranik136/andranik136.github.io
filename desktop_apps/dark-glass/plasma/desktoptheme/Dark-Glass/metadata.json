@@ -1,0 +1,20 @@
+{
+    "KPackageStructure": "Plasma/Theme",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Email": "andranik136@gmail.com",
+                "Name": "Andranik Shirinian"
+            }
+        ],
+        "Category": "",
+        "Description": "Deep obsidian glass Plasma 6 style with Electric Amethyst & Cyan accents for Bazzite",
+        "EnabledByDefault": true,
+        "Id": "Dark-Glass",
+        "License": "MIT",
+        "Name": "Dark Glass",
+        "Version": "1.0.0",
+        "Website": "https://andranik136.github.io"
+    },
+    "X-Plasma-API": "5.0"
+}

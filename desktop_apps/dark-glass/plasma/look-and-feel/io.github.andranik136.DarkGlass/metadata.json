@@ -1,0 +1,21 @@
+{
+    "KPackageStructure": "Plasma/LookAndFeel",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Email": "andranik136@gmail.com",
+                "Name": "Andranik Shirinian"
+            }
+        ],
+        "Category": "",
+        "Description": "Deep obsidian KDE Plasma 6 global theme for Bazzite with Electric Amethyst & Cyan accents",
+        "Id": "io.github.andranik136.DarkGlass",
+        "License": "MIT",
+        "Name": "Dark Glass",
+        "Version": "1.0.0",
+        "Website": "https://andranik136.github.io"
+    },
+    "Keywords": "Desktop;Workspace;Appearance;Look and Feel;Bazzite;Obsidian;Dark Glass;",
+    "X-Plasma-APIVersion": "2",
+    "X-Plasma-MainScript": "defaults"
+}

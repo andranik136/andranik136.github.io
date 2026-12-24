@@ -1,0 +1,13 @@
+{
+    "KPlugin": {
+        "Authors": [
+            {
+                "Email": "andranik136@gmail.com",
+                "Name": "Andranik Shirinian"
+            }
+        ],
+        "Id": "DarkGlass",
+        "License": "MIT",
+        "Name": "Dark Glass"
+    }
+}
