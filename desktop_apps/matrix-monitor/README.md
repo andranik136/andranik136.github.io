@@ -12,18 +12,34 @@ A retro black-and-vibrant-phosphor Linux desktop application designed to run ful
 - **Live System Log Stream**: Non-scrolling `journalctl -f` stream dynamically sized to fit the panel cleanly, with automatic reconnect on stream exit
 - **Clock, Date & Full-Month Calendar**: Large phosphor digital clock, day/date, uptime, and side-by-side full-month calendar with today highlighted
 - **Dynamic No-Scroll Layout**: Panels, fonts, and axes scale automatically to any window size, including landscape and portrait secondary monitors
-- **Vibrant Color Theme Selector & XDG Persistence**: Top-bar dropdown (and right-click menu) to switch between Matrix Green, Cyber Cyan, Amber Gold, Crimson Red, Electric Blue, Neon Purple, Hot Magenta, and Phosphor White; color theme, 12h/24h mode, GPU/Disk mode, fullscreen state, and preferred monitor connector persist in `${XDG_CONFIG_HOME:-~/.config}/io.github.andranik136.MatrixMonitor/settings.json`
+- **Vibrant Color Theme Selector & XDG Persistence**: Top-bar dropdown (and right-click menu) to switch between Matrix Green, Cyber Cyan, Amber Gold, Crimson Red, Electric Blue, Neon Purple, Hot Magenta, and Phosphor White; preferences persist in `${XDG_CONFIG_HOME:-~/.config}/io.github.andranik136.MatrixMonitor/settings.json`
+- **Versioning & GitHub Auto-Update**: Checks `version.json` on GitHub on startup (and via right-click -> *Check for Updates*), downloads the verified AppImage, and applies updates in-place
 
 ## Running
 
-```bash
-# Windowed mode (uses saved preferences unless overridden)
-./run.sh --windowed
+### AppImage (Recommended — Self-Contained)
 
-# Fullscreen on secondary monitor by index or connector name
-./run.sh --fullscreen --screen 1
+```bash
+chmod +x Matrix_System_Monitor-x86_64.AppImage
+./Matrix_System_Monitor-x86_64.AppImage --fullscreen --screen 1
+```
+
+### From Source
+
+```bash
+./run.sh --windowed
 ./run.sh --fullscreen --output DP-2
 ```
+
+## Building the AppImage
+
+Requires `uv`, `curl`, and `mksquashfs` (`squashfs-tools`):
+
+```bash
+./build_appimage.sh
+```
+
+This bundles standalone Python 3.12, `PySide6-Essentials`, and `psutil` into `../Matrix_System_Monitor-x86_64.AppImage` and updates `version.json` with the new SHA-256 checksum.
 
 ## Keyboard Shortcuts & Context Menu
 

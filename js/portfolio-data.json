@@ -34,10 +34,10 @@
     "title": "Matrix System Monitor",
     "date": "November 2026",
     "category": "Desktop Apps",
-    "description": "A retro black-and-phosphor-green PySide6 telemetry dashboard for Linux. Features live CPU, Memory/Swap, Network Down/Up, and GPU/Disk history graphs, streaming journalctl logs, a digital clock with full-month calendar, dynamic no-scroll resizing, and selectable vibrant color themes.",
+    "description": "A retro black-and-phosphor-green PySide6 telemetry dashboard packaged as a self-contained Linux AppImage. Features live CPU, Memory/Swap, Network Down/Up, and GPU/Disk history graphs, streaming journalctl logs, a digital clock with full-month calendar, dynamic no-scroll resizing, selectable vibrant color themes, and GitHub auto-updates.",
     "image": "/media/project-previews/matrix-monitor.png",
-    "link": "/desktop_apps/matrix-monitor.tar.gz",
-    "downloadName": "matrix-monitor.tar.gz"
+    "link": "/desktop_apps/Matrix_System_Monitor-x86_64.AppImage",
+    "downloadName": "Matrix_System_Monitor-x86_64.AppImage"
   },
   {
     "id": 33,

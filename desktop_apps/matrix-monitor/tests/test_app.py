@@ -21,6 +21,8 @@ from log_stream import JournalLogStreamer, _decode_message
 from metrics import TelemetryCollector, format_bytes_rate, format_gib, format_uptime
 from settings import AppSettings, load_settings, save_settings
 from theme import COLOR_PRESETS, MatrixPalette
+from updater import is_newer_version, parse_manifest_json, parse_version
+from version import APP_VERSION
 
 
 class TestFormattingAndMetrics(unittest.TestCase):
@@ -54,6 +56,7 @@ class TestSettingsPersistence(unittest.TestCase):
                 gpu_chart_mode="disk",
                 preferred_output="DP-2",
                 fullscreen=True,
+                auto_check_updates=False,
             )
             self.assertTrue(save_settings(original, cfg))
             loaded = load_settings(cfg)
@@ -100,6 +103,33 @@ class TestLogParsing(unittest.TestCase):
         self.assertEqual(entry.unit, "systemd")
         self.assertEqual(entry.priority, 4)
         self.assertEqual(entry.message, "Test warning event")
+
+
+class TestVersioningAndUpdater(unittest.TestCase):
+    def test_semver_comparison(self) -> None:
+        self.assertEqual(parse_version("v1.2.3"), (1, 2, 3))
+        self.assertTrue(is_newer_version("1.0.1", "1.0.0"))
+        self.assertTrue(is_newer_version("v1.1", "1.0.9"))
+        self.assertFalse(is_newer_version("1.0.0", "1.0.0"))
+        self.assertFalse(is_newer_version("0.9.9", "1.0.0"))
+        self.assertTrue(len(parse_version(APP_VERSION)) >= 2)
+
+    def test_manifest_parsing(self) -> None:
+        raw = json.dumps(
+            {
+                "version": "1.2.0",
+                "download_url": "https://example.com/Matrix.AppImage",
+                "sha256": "ABCD1234",
+                "notes": "Bug fixes",
+            }
+        )
+        info = parse_manifest_json(raw)
+        self.assertIsNotNone(info)
+        assert info is not None
+        self.assertEqual(info.version, "1.2.0")
+        self.assertEqual(info.sha256, "abcd1234")
+        self.assertIsNone(parse_manifest_json("{bad"))
+        self.assertIsNone(parse_manifest_json('{"version": "1.0.0"}'))
 
 
 if __name__ == "__main__":

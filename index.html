@@ -269,9 +269,6 @@
                     <div v-for="item in displayedPortfolio" :key="item.id" class="portfolio-item">
                         <div class="portfolio-image-container" @click="openPreview(item)" style="cursor: pointer;">
                             <div class="portfolio-image" :style="{ backgroundImage: 'url(' + item.image + ')' }"></div>
-                            <span class="portfolio-category-badge" :class="getCategoryClass(item.category)">
-                                {{ item.category }}
-                            </span>
                             <div v-if="item.videoSrc" class="video-play-indicator" aria-hidden="true">
                                 <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>
                             </div>
@@ -281,12 +278,10 @@
                         <div class="portfolio-content">
                             <p class="portfolio-date">
                                 {{ item.date }}
-                                <span v-if="item.category === 'Web Development'" class="vibe-coded-tag">· Vibe-coded</span>
-                                <span v-else-if="item.category === 'Desktop Apps'" class="vibe-coded-tag">· Linux</span>
+                                <span v-if="item.category === 'Desktop Apps'" class="vibe-coded-tag">· Linux</span>
                                 <span v-else-if="item.category === 'Videos'" class="vibe-coded-tag">· Vyond / Adweek</span>
                             </p>
                             <h3>{{ item.title }}</h3>
-                            <p>{{ item.description }}</p>
 
                             <div class="portfolio-footer">
                                 <a :href="item.link" :download="item.downloadName || null" class="btn-card-primary">
@@ -333,8 +328,7 @@
                     </span>
                     <span class="hud-label">
                         {{ previewItem.date }}
-                        <span v-if="previewItem.category === 'Web Development'" class="vibe-coded-tag">· Vibe-coded</span>
-                        <span v-else-if="previewItem.category === 'Desktop Apps'" class="vibe-coded-tag">· Linux</span>
+                        <span v-if="previewItem.category === 'Desktop Apps'" class="vibe-coded-tag">· Linux</span>
                         <span v-else-if="previewItem.category === 'Videos'" class="vibe-coded-tag">· Vyond / Adweek</span>
                     </span>
                 </div>
@@ -451,10 +445,10 @@
                         title: 'Matrix System Monitor',
                         date: 'November 2026',
                         category: 'Desktop Apps',
-                        description: 'A retro black-and-phosphor-green PySide6 telemetry dashboard for Linux. Features live CPU, Memory/Swap, Network Down/Up, and GPU/Disk history graphs, streaming journalctl logs, a digital clock with full-month calendar, dynamic no-scroll resizing, and selectable vibrant color themes.',
+                        description: 'A retro black-and-phosphor-green PySide6 telemetry dashboard packaged as a self-contained Linux AppImage. Features live CPU, Memory/Swap, Network Down/Up, and GPU/Disk history graphs, streaming journalctl logs, a digital clock with full-month calendar, dynamic no-scroll resizing, selectable vibrant color themes, and GitHub auto-updates.',
                         image: '/media/project-previews/matrix-monitor.png',
-                        link: '/desktop_apps/matrix-monitor.tar.gz',
-                        downloadName: 'matrix-monitor.tar.gz'
+                        link: '/desktop_apps/Matrix_System_Monitor-x86_64.AppImage',
+                        downloadName: 'Matrix_System_Monitor-x86_64.AppImage'
                     },
                     {
                         id: 36,

@@ -8,7 +8,7 @@ from datetime import datetime
 import json
 import time
 
-from PySide6.QtCore import QObject, QProcess, QTimer, Signal
+from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Signal
 
 
 @dataclass(frozen=True)
@@ -48,6 +48,10 @@ class JournalLogStreamer(QObject):
         self._restart_scheduled = False
         self._buffer = bytearray()
         self._process = QProcess(self)
+        env = QProcessEnvironment.systemEnvironment()
+        for var in ("LD_LIBRARY_PATH", "PYTHONHOME", "PYTHONPATH", "QT_PLUGIN_PATH", "QML2_IMPORT_PATH"):
+            env.remove(var)
+        self._process.setProcessEnvironment(env)
         self._process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self._process.readyReadStandardOutput.connect(self._on_ready_read)
         self._process.errorOccurred.connect(self._on_process_error)
@@ -127,7 +131,7 @@ class JournalLogStreamer(QObject):
             try:
                 dt = datetime.fromtimestamp(int(us_raw) / 1_000_000.0)
                 ts = dt.strftime("%H:%M:%S")
-            except ValueError, OSError:
+            except (ValueError, OSError):
                 ts = datetime.now().strftime("%H:%M:%S")
         else:
             ts = datetime.now().strftime("%H:%M:%S")
@@ -147,7 +151,7 @@ class JournalLogStreamer(QObject):
 
         try:
             prio = int(obj.get("PRIORITY", 6))
-        except ValueError, TypeError:
+        except (ValueError, TypeError):
             prio = 6
 
         return LogEntry(

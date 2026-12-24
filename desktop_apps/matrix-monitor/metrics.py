@@ -46,7 +46,7 @@ def format_uptime(seconds: float) -> str:
 def _read_int(path: Path) -> int | None:
     try:
         return int(path.read_text().strip())
-    except OSError, ValueError:
+    except (OSError, ValueError):
         return None
 
 
@@ -244,7 +244,7 @@ class TelemetryCollector:
             temp_c = float(parts[3]) if parts[3] not in ("N/A", "[N/A]", "") else None
             power_w = float(parts[4]) if parts[4] not in ("N/A", "[N/A]", "") else None
             return (busy, vram_used, vram_total, temp_c, power_w)
-        except OSError, subprocess.SubprocessError, ValueError:
+        except (OSError, subprocess.SubprocessError, ValueError):
             return (0.0, 0, 0, None, None)
 
     def sample(self) -> TelemetrySnapshot:
@@ -262,7 +262,10 @@ class TelemetryCollector:
         s.cpu_total = (sum(cores) / len(cores)) if cores else 0.0
         s.cpu_history.append(s.cpu_total)
 
-        freq = psutil.cpu_freq()
+        try:
+            freq = psutil.cpu_freq()
+        except OSError:
+            freq = None
         s.cpu_freq_ghz = (freq.current / 1000.0) if freq and freq.current else 0.0
         try:
             s.load_avg = os.getloadavg()
@@ -299,7 +302,10 @@ class TelemetryCollector:
         self._last_net = (iface, rx_total, tx_total)
 
         # Disk I/O
-        disk = psutil.disk_io_counters()
+        try:
+            disk = psutil.disk_io_counters()
+        except OSError:
+            disk = None
         if disk is not None and self._last_disk is not None:
             s.disk_read_bps = max(0.0, (disk.read_bytes - self._last_disk.read_bytes) / dt)
             s.disk_write_bps = max(0.0, (disk.write_bytes - self._last_disk.write_bytes) / dt)

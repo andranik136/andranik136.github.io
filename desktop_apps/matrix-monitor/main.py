@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
+import os
 from pathlib import Path
 import signal
 import sys
+import traceback
 
 from PySide6.QtCore import QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QGuiApplication, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
@@ -18,6 +21,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QMenu,
+    QPushButton,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -27,9 +31,31 @@ from log_stream import JournalLogStreamer
 from metrics import TelemetryCollector, format_bytes_rate, format_gib
 from settings import APP_ID, AppSettings, load_settings, save_settings
 from theme import COLOR_PRESETS, MatrixPalette, get_mono_font_family, make_mono_font
+from updater import UpdateInfo, UpdateManager
+from version import APP_VERSION
 from widgets.clock_calendar import ClockCalendarWidget
 from widgets.history_graph import GraphSeries, HistoryGraphWidget
 from widgets.log_panel import LogStreamPanel
+
+
+def _install_crash_logger() -> None:
+    """Write uncaught tracebacks to XDG state crash.log while keeping stderr output."""
+    orig_hook = sys.excepthook
+
+    def _excepthook(exc_type, exc_value, exc_tb) -> None:
+        state_base = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state"))
+        log_path = state_base / APP_ID / "crash.log"
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().isoformat(timespec="seconds")
+            tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+            with open(log_path, "a", encoding="utf-8") as fh:
+                fh.write(f"[{stamp}] v{APP_VERSION}\n{tb_text}\n")
+        except OSError:
+            pass
+        orig_hook(exc_type, exc_value, exc_tb)
+
+    sys.excepthook = _excepthook
 
 
 def _make_swatch_icon(hex_color: str) -> QIcon:
@@ -49,11 +75,11 @@ def _find_screen_index_by_name(output_name: str) -> int | None:
 
 
 class MatrixHeaderBar(QWidget):
-    """Thin top command bar with system identity, hints, and color theme dropdown."""
+    """Thin top command bar with system identity, update pill, hints, and color dropdown."""
 
-    def __init__(self, on_theme_selected, parent: QWidget | None = None) -> None:
+    def __init__(self, on_theme_selected, on_update_clicked, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.left_text = "MATRIX_SYS_MON // LINUX"
+        self.left_text = f"MATRIX_MON v{APP_VERSION} // LINUX"
         self.hint_text = "[F11] FULL  [M] MON  [T] 12/24H  [G] GPU/DISK  [SPACE] LOGS  [Q] QUIT"
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setFixedHeight(28)
@@ -65,6 +91,13 @@ class MatrixHeaderBar(QWidget):
         self._status_lbl = QLabel(self.left_text, self)
         self._status_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         layout.addWidget(self._status_lbl, stretch=1)
+
+        self.update_btn = QPushButton("", self)
+        self.update_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.update_btn.hide()
+        self.update_btn.clicked.connect(on_update_clicked)
+        layout.addWidget(self.update_btn)
 
         self._hint_lbl = QLabel(self.hint_text, self)
         self._hint_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -97,16 +130,16 @@ class MatrixHeaderBar(QWidget):
         mon_tag = f"MON {screen_idx + 1}/{max(1, screen_count)}"
         if output_name:
             mon_tag = f"{mon_tag} ({output_name})"
-        self.left_text = f"◆ MATRIX_MON // {os_name.upper()} // KERNEL {kernel} // {mon_tag}"
+        self.left_text = f"◆ MATRIX_MON v{APP_VERSION} // {os_name.upper()} // KERNEL {kernel} // {mon_tag}"
         self._status_lbl.setText(self.left_text)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         w = self.width()
-        if w > 1060:
+        if w > 1120:
             self._hint_lbl.setText(self.hint_text)
             self._hint_lbl.show()
-        elif w > 720:
+        elif w > 760:
             self._hint_lbl.setText("[F11] FULL  [M] MON  [Q] QUIT")
             self._hint_lbl.show()
         else:
@@ -114,12 +147,13 @@ class MatrixHeaderBar(QWidget):
 
         font_pt = max(7.0, min(9.5, w / 145.0))
         self._status_lbl.setFont(make_mono_font(font_pt, bold=True))
+        self.update_btn.setFont(make_mono_font(max(6.8, font_pt - 0.3), bold=True))
         self._hint_lbl.setFont(make_mono_font(max(6.8, font_pt - 0.6), bold=False))
         self._theme_lbl.setFont(make_mono_font(max(7.0, font_pt - 0.3), bold=True))
         self.theme_combo.setFont(make_mono_font(max(7.0, font_pt - 0.3), bold=True))
 
     def refresh_theme(self) -> None:
-        """Apply current MatrixPalette colors to header labels and dropdown."""
+        """Apply current MatrixPalette colors to header labels, update pill, and dropdown."""
         primary = MatrixPalette.PRIMARY.name()
         bright = MatrixPalette.BRIGHT.name()
         dim_text = MatrixPalette.TEXT_DIM.name()
@@ -131,6 +165,21 @@ class MatrixHeaderBar(QWidget):
         self._status_lbl.setStyleSheet(f"color: {primary}; background: transparent;")
         self._hint_lbl.setStyleSheet(f"color: {dim_text}; background: transparent;")
         self._theme_lbl.setStyleSheet(f"color: {bright}; background: transparent;")
+        self.update_btn.setStyleSheet(
+            f"""
+            QPushButton {{
+                background-color: {sel_bg};
+                color: {primary};
+                border: 1px solid {primary};
+                padding: 1px 8px;
+                font-family: "{font_family}";
+            }}
+            QPushButton:hover {{
+                background-color: {primary};
+                color: #000000;
+            }}
+            """
+        )
         self.theme_combo.setStyleSheet(
             f"""
             QComboBox {{
@@ -177,11 +226,11 @@ class MatrixMonitorWindow(QMainWindow):
         self,
         settings: AppSettings,
         initial_screen: int = 0,
-        start_fullscreen: bool = False,
         persist_changes: bool = True,
+        enable_auto_update: bool = True,
     ) -> None:
         super().__init__()
-        self.setWindowTitle("Matrix System Monitor")
+        self.setWindowTitle(f"Matrix System Monitor v{APP_VERSION}")
         self._settings = settings
         self._persist_changes = persist_changes
         MatrixPalette.apply_preset(settings.theme)
@@ -190,6 +239,9 @@ class MatrixMonitorWindow(QMainWindow):
         self._screen_index = initial_screen
         self._is_portrait: bool | None = None
         self._gpu_chart_mode = settings.gpu_chart_mode if settings.gpu_chart_mode in ("gpu", "disk") else "gpu"
+        self._pending_update: UpdateInfo | None = None
+        self._ready_restart_path: str = ""
+        self._manual_update_check = False
 
         self._root = QWidget(self)
         self._root.setStyleSheet("background-color: #000000;")
@@ -199,7 +251,7 @@ class MatrixMonitorWindow(QMainWindow):
         fg_vbox.setContentsMargins(8, 6, 8, 8)
         fg_vbox.setSpacing(6)
 
-        self._header = MatrixHeaderBar(self._on_theme_selected, self._root)
+        self._header = MatrixHeaderBar(self._on_theme_selected, self._on_update_button_clicked, self._root)
         idx = self._header.theme_combo.findData(MatrixPalette.PRESET_NAME)
         if idx >= 0:
             self._header.theme_combo.blockSignals(True)
@@ -240,6 +292,15 @@ class MatrixMonitorWindow(QMainWindow):
         self._logs.logs_updated.connect(self._sync_logs)
         self._logs.start()
 
+        # GitHub auto-updater
+        self._updater = UpdateManager(parent=self)
+        self._updater.update_available.connect(self._on_update_available)
+        self._updater.up_to_date.connect(self._on_up_to_date)
+        self._updater.check_failed.connect(self._on_update_check_failed)
+        self._updater.download_progress.connect(self._on_download_progress)
+        self._updater.update_ready.connect(self._on_update_ready)
+        self._updater.update_error.connect(self._on_update_error)
+
         # Sampling timer (1 Hz smooth telemetry)
         self._sample_timer = QTimer(self)
         self._sample_timer.setInterval(1000)
@@ -253,7 +314,34 @@ class MatrixMonitorWindow(QMainWindow):
         self._setup_shortcuts()
 
         self.resize(1360, 820)
-        self._move_to_screen(self._screen_index, fullscreen=start_fullscreen, save=False)
+
+        if enable_auto_update and settings.auto_check_updates:
+            QTimer.singleShot(3000, self._updater.check_async)
+
+    def present(self, fullscreen: bool = False) -> None:
+        """Show the window once on the target screen, avoiding Wayland double-show glitches."""
+        screens = QGuiApplication.screens()
+        if screens:
+            self._screen_index = max(0, min(self._screen_index, len(screens) - 1))
+            target = screens[self._screen_index]
+            self.winId()
+            if self.windowHandle() is not None:
+                self.windowHandle().setScreen(target)
+            if fullscreen:
+                self.setGeometry(target.geometry())
+            else:
+                geom = target.availableGeometry()
+                w = min(self.width(), int(geom.width() * 0.92))
+                h = min(self.height(), int(geom.height() * 0.92))
+                x = geom.x() + (geom.width() - w) // 2
+                y = geom.y() + (geom.height() - h) // 2
+                self.setGeometry(x, y, w, h)
+
+        self._update_header_meta()
+        if fullscreen:
+            self.showFullScreen()
+        else:
+            self.show()
 
     def _save_preferences(self) -> None:
         if not self._persist_changes:
@@ -294,6 +382,74 @@ class MatrixMonitorWindow(QMainWindow):
             self,
         ):
             w.update()
+
+    def _check_for_updates_manual(self) -> None:
+        self._manual_update_check = True
+        self._header.update_btn.setText("CHECKING...")
+        self._header.update_btn.setEnabled(False)
+        self._header.update_btn.show()
+        self._updater.check_async()
+
+    def _on_update_available(self, info: UpdateInfo) -> None:
+        self._manual_update_check = False
+        self._pending_update = info
+        self._ready_restart_path = ""
+        self._header.update_btn.setText(f"UPDATE v{info.version}")
+        self._header.update_btn.setEnabled(True)
+        self._header.update_btn.show()
+
+    def _on_up_to_date(self) -> None:
+        if self._manual_update_check:
+            self._manual_update_check = False
+            self._header.update_btn.setText(f"v{APP_VERSION} UP TO DATE")
+            self._header.update_btn.setEnabled(False)
+            self._header.update_btn.show()
+            QTimer.singleShot(3500, self._hide_idle_update_btn)
+
+    def _on_update_check_failed(self, _reason: str) -> None:
+        if self._manual_update_check:
+            self._manual_update_check = False
+            self._header.update_btn.setText("UPDATE CHECK FAILED")
+            self._header.update_btn.setEnabled(False)
+            self._header.update_btn.show()
+            QTimer.singleShot(3500, self._hide_idle_update_btn)
+
+    def _hide_idle_update_btn(self) -> None:
+        if self._pending_update is None and not self._ready_restart_path:
+            self._header.update_btn.hide()
+
+    def _on_update_button_clicked(self) -> None:
+        if self._ready_restart_path:
+            self._restart_into_appimage(self._ready_restart_path)
+            return
+        if self._pending_update is not None:
+            self._header.update_btn.setEnabled(False)
+            self._header.update_btn.setText("UPDATING 0%")
+            self._updater.download_and_apply_async(self._pending_update)
+
+    def _on_download_progress(self, pct: int) -> None:
+        self._header.update_btn.setText(f"UPDATING {pct}%")
+
+    def _on_update_ready(self, path_str: str) -> None:
+        self._pending_update = None
+        if os.environ.get("APPIMAGE"):
+            self._ready_restart_path = path_str
+            self._header.update_btn.setText("RESTART TO APPLY")
+            self._header.update_btn.setEnabled(True)
+            self._header.update_btn.show()
+        else:
+            self._header.update_btn.setText("SAVED TO DOWNLOADS")
+            self._header.update_btn.setEnabled(False)
+            self._header.update_btn.show()
+            QTimer.singleShot(5000, self._hide_idle_update_btn)
+
+    def _on_update_error(self, _err: str) -> None:
+        self._header.update_btn.setText("UPDATE FAILED — RETRY")
+        self._header.update_btn.setEnabled(True)
+
+    def _restart_into_appimage(self, appimage_path: str) -> None:
+        self._logs.stop()
+        os.execv(appimage_path, [appimage_path, *sys.argv[1:]])
 
     def _toggle_24h(self) -> None:
         self._settings.use_24h = self._clock_cal.toggle_24h()
@@ -376,41 +532,41 @@ class MatrixMonitorWindow(QMainWindow):
         self._header.set_status(s.os_name, s.kernel.split("-")[0], self._screen_index, len(screens), out_name)
 
     def _apply_responsive_layout(self, force: bool = False) -> None:
-        """Reflow panels between landscape (side-by-side) and portrait (stacked) without scrolling."""
+        """Reflow panels directly on self._grid between landscape and portrait without scrolling."""
         portrait = self.height() > self.width() * 1.05
         if not force and portrait == self._is_portrait:
             return
         self._is_portrait = portrait
 
-        while self._grid.count():
-            item = self._grid.takeAt(0)
-            if item.widget() is not None:
-                item.widget().setParent(self._grid_host)
+        panels = (
+            self._cpu_graph,
+            self._mem_graph,
+            self._net_graph,
+            self._gpu_disk_graph,
+            self._clock_cal,
+            self._log_panel,
+        )
+        for panel in panels:
+            self._grid.removeWidget(panel)
 
         for i in range(6):
             self._grid.setRowStretch(i, 0)
             self._grid.setColumnStretch(i, 0)
 
         if not portrait:
-            left_graphs = QWidget(self._grid_host)
-            left_vbox = QVBoxLayout(left_graphs)
-            left_vbox.setContentsMargins(0, 0, 0, 0)
-            left_vbox.setSpacing(8)
-            for graph in (self._cpu_graph, self._mem_graph, self._net_graph, self._gpu_disk_graph):
-                left_vbox.addWidget(graph, stretch=1)
+            self._grid.addWidget(self._cpu_graph, 0, 0)
+            self._grid.addWidget(self._mem_graph, 1, 0)
+            self._grid.addWidget(self._net_graph, 2, 0)
+            self._grid.addWidget(self._gpu_disk_graph, 3, 0)
+            self._grid.addWidget(self._clock_cal, 0, 1, 1, 1)
+            self._grid.addWidget(self._log_panel, 1, 1, 3, 1)
 
-            right_pane = QWidget(self._grid_host)
-            right_vbox = QVBoxLayout(right_pane)
-            right_vbox.setContentsMargins(0, 0, 0, 0)
-            right_vbox.setSpacing(8)
-            right_vbox.addWidget(self._clock_cal, stretch=28)
-            right_vbox.addWidget(self._log_panel, stretch=72)
-
-            self._grid.addWidget(left_graphs, 0, 0)
-            self._grid.addWidget(right_pane, 0, 1)
             self._grid.setColumnStretch(0, 56)
             self._grid.setColumnStretch(1, 44)
-            self._grid.setRowStretch(0, 1)
+            self._grid.setRowStretch(0, 28)
+            self._grid.setRowStretch(1, 24)
+            self._grid.setRowStretch(2, 24)
+            self._grid.setRowStretch(3, 24)
         else:
             self._grid.addWidget(self._clock_cal, 0, 0, 1, 2)
             self._grid.addWidget(self._cpu_graph, 1, 0)
@@ -425,6 +581,9 @@ class MatrixMonitorWindow(QMainWindow):
             self._grid.setRowStretch(1, 24)
             self._grid.setRowStretch(2, 23)
             self._grid.setRowStretch(3, 32)
+
+        for panel in panels:
+            panel.show()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -485,6 +644,11 @@ class MatrixMonitorWindow(QMainWindow):
         act_logs = QAction("Resume Logs (Space)" if self._logs.paused else "Pause Logs (Space)", self)
         act_logs.triggered.connect(self._toggle_logs_pause)
         menu.addAction(act_logs)
+
+        menu.addSeparator()
+        act_update = QAction(f"Check for Updates (v{APP_VERSION})", self)
+        act_update.triggered.connect(self._check_for_updates_manual)
+        menu.addAction(act_update)
 
         menu.addSeparator()
         act_quit = QAction("Quit (Q)", self)
@@ -594,6 +758,12 @@ class MatrixMonitorWindow(QMainWindow):
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Retro Matrix Linux System Monitor")
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"Matrix System Monitor {APP_VERSION}",
+    )
     fs_group = parser.add_mutually_exclusive_group()
     fs_group.add_argument(
         "-f",
@@ -658,9 +828,11 @@ def _install_signal_handlers(app: QApplication) -> QTimer:
 
 
 def main() -> int:
+    _install_crash_logger()
     args = parse_args(sys.argv[1:])
     app = QApplication(sys.argv)
     app.setApplicationName("Matrix System Monitor")
+    app.setApplicationVersion(APP_VERSION)
     app.setDesktopFileName(APP_ID)
 
     icon_path = Path(__file__).resolve().parent / "assets" / f"{APP_ID}.svg"
@@ -697,15 +869,15 @@ def main() -> int:
     window = MatrixMonitorWindow(
         settings=settings,
         initial_screen=screen_idx,
-        start_fullscreen=start_fullscreen,
         persist_changes=not is_screenshot,
+        enable_auto_update=not is_screenshot,
     )
 
     if args.size and "x" in args.size.lower():
         w_str, h_str = args.size.lower().split("x", 1)
         window.resize(int(w_str), int(h_str))
 
-    window.show()
+    window.present(fullscreen=start_fullscreen)
     _sig_timer = _install_signal_handlers(app)
 
     if args.screenshot:

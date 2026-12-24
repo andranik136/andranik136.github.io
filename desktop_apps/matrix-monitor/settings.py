@@ -26,6 +26,7 @@ class AppSettings:
     gpu_chart_mode: str = "gpu"
     preferred_output: str = ""
     fullscreen: bool = False
+    auto_check_updates: bool = True
 
 
 def load_settings(config_path: Path | None = None) -> AppSettings:
@@ -34,7 +35,7 @@ def load_settings(config_path: Path | None = None) -> AppSettings:
     defaults = AppSettings()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except OSError, json.JSONDecodeError, ValueError:
+    except (OSError, json.JSONDecodeError, ValueError):
         return defaults
 
     if not isinstance(raw, dict):
@@ -46,6 +47,7 @@ def load_settings(config_path: Path | None = None) -> AppSettings:
         gpu_chart_mode=str(raw.get("gpu_chart_mode", defaults.gpu_chart_mode)),
         preferred_output=str(raw.get("preferred_output", defaults.preferred_output)),
         fullscreen=bool(raw.get("fullscreen", defaults.fullscreen)),
+        auto_check_updates=bool(raw.get("auto_check_updates", defaults.auto_check_updates)),
     )
 
 

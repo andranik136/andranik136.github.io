@@ -1,0 +1,6 @@
+{
+  "version": "1.0.0",
+  "download_url": "https://andranik136.github.io/desktop_apps/Matrix_System_Monitor-x86_64.AppImage",
+  "sha256": "32b017cdf543303770542722dc63a98e7479e63b4a982ee3e374ead4f17e67c7",
+  "notes": "Initial AppImage release with Wayland fullscreen fix, responsive grid fix, and GitHub auto-updater."
+}
